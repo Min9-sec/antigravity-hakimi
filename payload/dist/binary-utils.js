@@ -38,26 +38,23 @@ function readCString(buf, start, maxLen = 2048) {
   return buf.subarray(start, end).toString('utf8');
 }
 
-function decodeArm64BneTarget(word, instrOffset) {
-  if (((word & 0xff00001f) >>> 0) !== 0x54000001) return null;
+function decodeArm64CondBranchTarget(word, instrOffset, cond = null) {
+  if (((word & 0xff000010) >>> 0) !== 0x54000000) return null;
+  if (cond !== null && (word & 0x0f) !== cond) return null;
   const imm19 = signExtend((word >> 5) & 0x7ffff, 19);
   return instrOffset + imm19 * 4;
 }
 
+function decodeArm64BneTarget(word, instrOffset) {
+  return decodeArm64CondBranchTarget(word, instrOffset, 1);
+}
+
 function decodeArm64BeqTarget(word, instrOffset) {
-  if (((word & 0xff00001f) >>> 0) !== 0x54000000) return null;
-  const imm19 = signExtend((word >> 5) & 0x7ffff, 19);
-  return instrOffset + imm19 * 4;
+  return decodeArm64CondBranchTarget(word, instrOffset, 0);
 }
 
 function decodeArm64CbzTarget(word, instrOffset) {
   if (((word & 0xff000000) >>> 0) !== 0xb4000000) return null;
-  const imm19 = signExtend((word >> 5) & 0x7ffff, 19);
-  return instrOffset + imm19 * 4;
-}
-
-function decodeArm64CondBranchTarget(word, instrOffset) {
-  if (((word & 0xff000010) >>> 0) !== 0x54000000) return null;
   const imm19 = signExtend((word >> 5) & 0x7ffff, 19);
   return instrOffset + imm19 * 4;
 }
@@ -229,83 +226,160 @@ function scanGopclntabBySuffix(buf, targetSuffixes, options = {}) {
   return { foundPcln, funcs: Object.create(null) };
 }
 
+function findArm64LoopExits(buf, loopTop, limitOff, minDest, fnEnd, span) {
+  const exits = [];
+  const end = Math.min(limitOff, loopTop + span);
+  for (let r = loopTop; r < end; r += 4) {
+    const dest = decodeArm64CondBranchTarget(buf.readUInt32LE(r), r);
+    if (dest !== null && dest >= minDest && dest < fnEnd) exits.push(dest);
+  }
+  return exits;
+}
+
+function buildArm64RegionResult(buf, fnName, fnStart, fnEnd, cmpOffset, branchOffset, state, targetOffset, allowedCount, hasFreeTieConst) {
+  const off26 = (targetOffset - branchOffset) / 4;
+  if (!Number.isInteger(off26) || off26 < -(1 << 25) || off26 >= (1 << 25)) {
+    return { ok: false, status: 'out_of_range', code: 'BRANCH_OUT_OF_RANGE', fnName, error: '地区解锁跳转分支距离超出 ARM64 b 指令范围' };
+  }
+  const patchedWord = (0x14000000 | (off26 & 0x03ffffff)) >>> 0;
+  const patchedBytes = Buffer.alloc(4);
+  patchedBytes.writeUInt32LE(patchedWord, 0);
+  return {
+    ok: true,
+    arch: 'arm64',
+    status: state,
+    fnName,
+    fnStart,
+    fnEnd,
+    cmpOffset,
+    branchOffset,
+    branchLength: 4,
+    relOffsetInFn: cmpOffset - fnStart,
+    targetOffset,
+    currentWord: buf.readUInt32LE(branchOffset) >>> 0,
+    patchedWord,
+    currentBytes: Buffer.from(buf.subarray(branchOffset, branchOffset + 4)),
+    patchedBytes,
+    allowedTiersCount: allowedCount,
+    hasFreeTieConst,
+  };
+}
+
 /**
- * Shared adaptive ARM64 instruction-pattern analyzer for authclient.ValidateAndOnboardAccount.
- * Distinguishes allowedTiers (BREAK_ONLY) vs ineligibleTiers (HAS_MATCH_BODY) loops across
- * both macOS Mach-O ARM64 and Linux ELF64 ARM64 binaries.
+ * Shared adaptive ARM64 analyzer for checkFreeTierEligibility / ValidateAndOnboardAccount.
+ * Supports both legacy/1.5.27 backward-jump ineligibleTiers loops and 1.5.28+ forward-skip
+ * loops converging at the `selected == nil` (`cbz xN, retNil`) gate.
  */
 function analyzeArm64RegionInRange(buf, fnStart, fnEnd, fnName) {
   let hasFreeTieConst = false;
   for (let p = fnStart; p <= fnEnd - 4; p += 4) {
-    const w = buf.readUInt32LE(p);
-    if (((w & 0x7fffffe0) >>> 0) === 0x528e4cc0) {
+    if (((buf.readUInt32LE(p) & 0x7fffffe0) >>> 0) === 0x528e4cc0) {
       hasFreeTieConst = true;
       break;
     }
   }
 
+  const checkFn = isCheckFreeTierFn(fnName);
   const candidates = [];
+  const forwardLoops = [];
+
   for (let p = fnStart; p <= fnEnd - 20; p += 4) {
-    const w0 = buf.readUInt32LE(p);
-    // cmp xN/wN, #9 (length of "free-tier")
-    if (((w0 & 0x7ffffc1f) >>> 0) !== 0x7100241f) continue;
+    if (((buf.readUInt32LE(p) & 0x7ffffc1f) >>> 0) !== 0x7100241f) continue; // cmp xN/wN, #9
 
     const w1 = buf.readUInt32LE(p + 4);
     let T = decodeArm64BneTarget(w1, p + 4);
-    let state = null;
-    if (T !== null) {
-      state = 'unpatched';
-    } else {
+    let state = T !== null ? 'unpatched' : null;
+    if (T === null) {
       T = decodeArm64UncondBranchTarget(w1, p + 4);
       if (T !== null) state = 'patched';
     }
-    if (T === null || T < fnStart || T >= p) continue;
+    if (T === null) continue;
 
-    // Locate stage-3 tail check: cmp wM/xM, #0x72 ('r') ; b.ne T within [p+8, p+0x48)
+    // 1.5.28+ forward-skip "free-tier" check inside checkFreeTierEligibility
+    if (checkFn && state === 'unpatched' && T > p + 8 && T <= Math.min(fnEnd - 4, p + 0x60)) {
+      const F = T;
+      let inter = 0;
+      let loopBack = null;
+      let loopAfter = null;
+      for (let q = p + 8; q <= Math.min(fnEnd - 8, F - 8); q += 4) {
+        const wq0 = buf.readUInt32LE(q);
+        const wq1 = buf.readUInt32LE(q + 4);
+        if (((wq0 & 0x7ffffc1f) >>> 0) === 0x7101c81f) {
+          const beqT = decodeArm64BeqTarget(wq1, q + 4);
+          const bneF = decodeArm64BneTarget(wq1, q + 4);
+          for (let r = F; r <= Math.min(fnEnd - 4, F + 0x14); r += 4) {
+            const bt = decodeArm64UncondBranchTarget(buf.readUInt32LE(r), r);
+            if (bt !== null && ((beqT !== null && beqT >= fnStart && beqT < p && bt === beqT) || (bneF === F && bt >= fnStart && bt < p))) {
+              loopBack = bt;
+              loopAfter = r + 4;
+              break;
+            }
+          }
+          if (loopBack !== null) break;
+        }
+        if (decodeArm64BneTarget(wq0, q) === F) inter++;
+      }
+      if (loopBack !== null && inter >= 1) {
+        const exits = findArm64LoopExits(buf, loopBack, p, loopAfter, fnEnd, 0x40);
+        if (exits.length > 0) forwardLoops.push(Math.min(...exits));
+      }
+      continue;
+    }
+
+    if (T < fnStart || T >= p) continue;
+
     let tailEnd = null;
-    let interBneCount = 0;
-    const searchLimit = Math.min(fnEnd - 8, p + 0x48);
-    for (let q = p + 8; q <= searchLimit; q += 4) {
+    let inter = 0;
+    for (let q = p + 8; q <= Math.min(fnEnd - 8, p + 0x48); q += 4) {
       const wq0 = buf.readUInt32LE(q);
       const wq1 = buf.readUInt32LE(q + 4);
-      if (((wq0 & 0x7ffffc1f) >>> 0) === 0x7101c81f) {
-        const qt = decodeArm64BneTarget(wq1, q + 4);
-        if (qt === T) {
-          tailEnd = q + 8;
-          break;
-        }
+      if (((wq0 & 0x7ffffc1f) >>> 0) === 0x7101c81f && decodeArm64BneTarget(wq1, q + 4) === T) {
+        tailEnd = q + 8;
+        break;
       }
-      if (decodeArm64BneTarget(wq0, q) === T) {
-        interBneCount++;
-      }
+      if (decodeArm64BneTarget(wq0, q) === T) inter++;
     }
-    if (tailEnd === null || interBneCount < 1) continue;
+    if (tailEnd === null || inter < 1) continue;
 
-    // Inspect loop-exit branches inside [T, min(p, T + 0x30))
-    const loopExits = [];
-    const loopScanEnd = Math.min(p, T + 0x30);
-    for (let r = T; r < loopScanEnd; r += 4) {
-      const wr = buf.readUInt32LE(r);
-      const dest = decodeArm64CondBranchTarget(wr, r);
-      if (dest !== null && dest >= tailEnd) {
-        loopExits.push({ offset: r, dest });
-      }
-    }
-    if (loopExits.length === 0) continue;
+    const exits = findArm64LoopExits(buf, T, p, tailEnd, fnEnd, 0x30);
+    if (exits.length === 0) continue;
 
-    const isBreakOnly = loopExits.every((e) => e.dest === tailEnd);
-    const isEarlyReturn = !isBreakOnly && isArm64EarlyReturnNil(buf, tailEnd, fnEnd);
-    const isAllowedExit = isBreakOnly || isEarlyReturn;
-    const hasMatchBody = !isAllowedExit && loopExits.some((e) => e.dest > tailEnd);
-    candidates.push({ p, w0, w1, T, tailEnd, state, loopExits, hasMatchBody, isBreakOnly, isEarlyReturn, isAllowedExit });
+    const isBreakOnly = exits.every((d) => d === tailEnd);
+    const isAllowedExit = isBreakOnly || isArm64EarlyReturnNil(buf, tailEnd, fnEnd);
+    const hasMatchBody = !isAllowedExit && exits.some((d) => d > tailEnd);
+    candidates.push({ p, T, state, hasMatchBody, isAllowedExit });
   }
 
   const ineligible = candidates.filter((c) => c.hasMatchBody);
   const allowed = candidates.filter((c) => c.isAllowedExit && !c.hasMatchBody);
 
-  if (ineligible.length === 0 && isCheckFreeTierFn(fnName)) {
-    const gateRes = analyzeArm64SelectedTierGate(buf, fnStart, fnEnd, fnName, allowed, hasFreeTieConst);
-    if (gateRes) return gateRes;
+  if (ineligible.length === 0 && forwardLoops.length > 0 && checkFn) {
+    if (forwardLoops.length > 1) {
+      return { ok: false, status: 'ambiguous', code: 'AMBIGUOUS_MATCH', fnName, fnStart, fnEnd, error: `在 ${fnName} 中命中 ${forwardLoops.length} 处候选前向 free-tier 循环，为安全起见停止处理` };
+    }
+    const loopEnd = forwardLoops[0];
+    const gates = [];
+    for (let g = loopEnd; g <= Math.min(fnEnd - 4, loopEnd + 0x100); g += 4) {
+      const wg = buf.readUInt32LE(g);
+      let E = decodeArm64CbzTarget(wg, g);
+      let state = E !== null ? 'unpatched' : null;
+      if (E === null) {
+        E = decodeArm64UncondBranchTarget(wg, g);
+        if (E !== null) state = 'patched';
+      }
+      if (E !== null && E > g + 0x10 && E < fnEnd && isArm64EarlyReturnNil(buf, E, fnEnd, { followBranch: false })) {
+        gates.push({ g, E, state });
+      }
+    }
+    if (gates.length > 1) {
+      return { ok: false, status: 'ambiguous', code: 'AMBIGUOUS_MATCH', fnName, fnStart, fnEnd, error: `在 ${fnName} 中命中 ${gates.length} 处候选 selected-tier 门控分支，为安全起见停止处理` };
+    }
+    if (gates.length === 1) {
+      if (allowed.some((c) => c.state !== 'unpatched')) {
+        return { ok: false, status: 'corrupted_allowed_tiers', code: 'ALLOWED_TIERS_MODIFIED', fnName, error: '检测到 allowedTiers 循环被意外修改' };
+      }
+      return buildArm64RegionResult(buf, fnName, fnStart, fnEnd, gates[0].g, gates[0].g, gates[0].state, gates[0].E, allowed.length, hasFreeTieConst);
+    }
   }
 
   if (ineligible.length === 0) {
@@ -321,224 +395,15 @@ function analyzeArm64RegionInRange(buf, fnStart, fnEnd, fnName) {
       error: `在 ${fnName} 中未找到 free-tier 地区限制分支，新版反重力可能已移除或重构该逻辑`,
     };
   }
-
   if (ineligible.length > 1) {
-    return {
-      ok: false,
-      status: 'ambiguous',
-      code: 'AMBIGUOUS_MATCH',
-      fnName,
-      fnStart,
-      fnEnd,
-      error: `在 ${fnName || 'ValidateAndOnboardAccount'} 中命中 ${ineligible.length} 处候选分支，为安全起见停止处理`,
-    };
+    return { ok: false, status: 'ambiguous', code: 'AMBIGUOUS_MATCH', fnName, fnStart, fnEnd, error: `在 ${fnName || 'ValidateAndOnboardAccount'} 中命中 ${ineligible.length} 处候选分支，为安全起见停止处理` };
   }
-
   if (allowed.some((c) => c.state !== 'unpatched')) {
-    return {
-      ok: false,
-      status: 'corrupted_allowed_tiers',
-      code: 'ALLOWED_TIERS_MODIFIED',
-      fnName,
-      error: '检测到 allowedTiers 循环被意外修改',
-    };
+    return { ok: false, status: 'corrupted_allowed_tiers', code: 'ALLOWED_TIERS_MODIFIED', fnName, error: '检测到 allowedTiers 循环被意外修改' };
   }
 
   const hit = ineligible[0];
-  const branchOffset = hit.p + 4;
-  const off26 = (hit.T - branchOffset) / 4;
-  if (!Number.isInteger(off26) || off26 < -(1 << 25) || off26 >= (1 << 25)) {
-    return {
-      ok: false,
-      status: 'out_of_range',
-      code: 'BRANCH_OUT_OF_RANGE',
-      fnName,
-      error: '地区解锁跳转分支距离超出 ARM64 b 指令范围',
-    };
-  }
-
-  const patchedWord = (0x14000000 | (off26 & 0x03ffffff)) >>> 0;
-  const patchedBytes = Buffer.alloc(4);
-  patchedBytes.writeUInt32LE(patchedWord, 0);
-
-  return {
-    ok: true,
-    arch: 'arm64',
-    status: hit.state,
-    fnName,
-    fnStart,
-    fnEnd,
-    cmpOffset: hit.p,
-    branchOffset,
-    branchLength: 4,
-    relOffsetInFn: hit.p - fnStart,
-    targetOffset: hit.T,
-    currentWord: hit.w1 >>> 0,
-    patchedWord,
-    currentBytes: Buffer.from(buf.subarray(branchOffset, branchOffset + 4)),
-    patchedBytes,
-    allowedTiersCount: allowed.length,
-    hasFreeTieConst,
-  };
-}
-
-/**
- * Analyze the 1.5.28+ `authclient.checkFreeTierEligibility` layout on ARM64:
- * the `ineligibleTiers` loop records `matchedTier` / `freeTier` via forward-skip
- * `"free-tier"` checks (no early `break`) and converges with an empty-`allowedTiers`
- * fallback at a single `if selected == nil { return nil }` (`cbz xN, retNil`) gate.
- * Patching that gate to `b retNil` bypasses all three ineligible-tier rejection paths.
- */
-function analyzeArm64SelectedTierGate(buf, fnStart, fnEnd, fnName, allowed, hasFreeTieConst) {
-  const forwardLoops = [];
-  for (let p = fnStart; p <= fnEnd - 20; p += 4) {
-    const w0 = buf.readUInt32LE(p);
-    if (((w0 & 0x7ffffc1f) >>> 0) !== 0x7100241f) continue; // cmp xN/wN, #9
-
-    const w1 = buf.readUInt32LE(p + 4);
-    const F = decodeArm64BneTarget(w1, p + 4);
-    if (F === null || F <= p + 8 || F > Math.min(fnEnd - 4, p + 0x60)) continue;
-
-    let interBneCount = 0;
-    let loopBack = null;
-    let loopAfter = null;
-    const tailLimit = Math.min(fnEnd - 8, F - 8);
-    for (let q = p + 8; q <= tailLimit; q += 4) {
-      const wq0 = buf.readUInt32LE(q);
-      const wq1 = buf.readUInt32LE(q + 4);
-      if (((wq0 & 0x7ffffc1f) >>> 0) === 0x7101c81f) {
-        const beqT = decodeArm64BeqTarget(wq1, q + 4);
-        const bneF = decodeArm64BneTarget(wq1, q + 4);
-        const backLimit = Math.min(fnEnd - 4, F + 0x14);
-        if (beqT !== null && beqT >= fnStart && beqT < p) {
-          for (let r = F; r <= backLimit; r += 4) {
-            if (decodeArm64UncondBranchTarget(buf.readUInt32LE(r), r) === beqT) {
-              loopBack = beqT;
-              loopAfter = r + 4;
-              break;
-            }
-          }
-          if (loopBack !== null) break;
-        } else if (bneF === F) {
-          for (let r = F; r <= backLimit; r += 4) {
-            const backT = decodeArm64UncondBranchTarget(buf.readUInt32LE(r), r);
-            if (backT !== null && backT >= fnStart && backT < p) {
-              loopBack = backT;
-              loopAfter = r + 4;
-              break;
-            }
-          }
-          if (loopBack !== null) break;
-        }
-      }
-      if (decodeArm64BneTarget(wq0, q) === F) {
-        interBneCount++;
-      }
-    }
-    if (loopBack === null || interBneCount < 1) continue;
-
-    const exitDests = [];
-    const loopScanEnd = Math.min(p, loopBack + 0x40);
-    for (let r = loopBack; r < loopScanEnd; r += 4) {
-      const dest = decodeArm64CondBranchTarget(buf.readUInt32LE(r), r);
-      if (dest !== null && dest >= loopAfter && dest < fnEnd) {
-        exitDests.push(dest);
-      }
-    }
-    if (exitDests.length === 0) continue;
-    forwardLoops.push({ p, F, loopBack, loopEnd: Math.min(...exitDests) });
-  }
-
-  if (forwardLoops.length === 0) return null;
-  if (forwardLoops.length > 1) {
-    return {
-      ok: false,
-      status: 'ambiguous',
-      code: 'AMBIGUOUS_MATCH',
-      fnName,
-      fnStart,
-      fnEnd,
-      error: `在 ${fnName} 中命中 ${forwardLoops.length} 处候选前向 free-tier 循环，为安全起见停止处理`,
-    };
-  }
-
-  const { loopEnd } = forwardLoops[0];
-  const gateScanEnd = Math.min(fnEnd - 4, loopEnd + 0x100);
-  const gates = [];
-  for (let g = loopEnd; g <= gateScanEnd; g += 4) {
-    const wg = buf.readUInt32LE(g);
-    let E = decodeArm64CbzTarget(wg, g);
-    let state = null;
-    if (E !== null) {
-      state = 'unpatched';
-    } else {
-      E = decodeArm64UncondBranchTarget(wg, g);
-      if (E !== null) state = 'patched';
-    }
-    if (E === null || E <= g + 0x10 || E >= fnEnd) continue;
-    if (!isArm64EarlyReturnNil(buf, E, fnEnd, { followBranch: false })) continue;
-    gates.push({ g, wg, E, state });
-  }
-
-  if (gates.length === 0) return null;
-  if (gates.length > 1) {
-    return {
-      ok: false,
-      status: 'ambiguous',
-      code: 'AMBIGUOUS_MATCH',
-      fnName,
-      fnStart,
-      fnEnd,
-      error: `在 ${fnName} 中命中 ${gates.length} 处候选 selected-tier 门控分支，为安全起见停止处理`,
-    };
-  }
-
-  if (allowed.some((c) => c.state !== 'unpatched')) {
-    return {
-      ok: false,
-      status: 'corrupted_allowed_tiers',
-      code: 'ALLOWED_TIERS_MODIFIED',
-      fnName,
-      error: '检测到 allowedTiers 循环被意外修改',
-    };
-  }
-
-  const hit = gates[0];
-  const branchOffset = hit.g;
-  const off26 = (hit.E - branchOffset) / 4;
-  if (!Number.isInteger(off26) || off26 < -(1 << 25) || off26 >= (1 << 25)) {
-    return {
-      ok: false,
-      status: 'out_of_range',
-      code: 'BRANCH_OUT_OF_RANGE',
-      fnName,
-      error: '地区解锁跳转分支距离超出 ARM64 b 指令范围',
-    };
-  }
-
-  const patchedWord = (0x14000000 | (off26 & 0x03ffffff)) >>> 0;
-  const patchedBytes = Buffer.alloc(4);
-  patchedBytes.writeUInt32LE(patchedWord, 0);
-
-  return {
-    ok: true,
-    arch: 'arm64',
-    status: hit.state,
-    fnName,
-    fnStart,
-    fnEnd,
-    cmpOffset: branchOffset,
-    branchOffset,
-    branchLength: 4,
-    relOffsetInFn: branchOffset - fnStart,
-    targetOffset: hit.E,
-    currentWord: hit.wg >>> 0,
-    patchedWord,
-    currentBytes: Buffer.from(buf.subarray(branchOffset, branchOffset + 4)),
-    patchedBytes,
-    allowedTiersCount: allowed.length,
-    hasFreeTieConst,
-  };
+  return buildArm64RegionResult(buf, fnName, fnStart, fnEnd, hit.p, hit.p + 4, hit.state, hit.T, allowed.length, hasFreeTieConst);
 }
 
 module.exports = {

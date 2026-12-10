@@ -30,6 +30,9 @@
    - 桌面端汉化运行时（`payload/dist/i18n/i18n-runtime.js`）与 Markdown `remark-gfm` 单波浪线修复预加载钩子（`buildMarkdownMainWorldPatchScript`）必须严格限定于本地 Electron 界面渲染，不得触碰提示词或外发网络请求。
 6. **自定义网络代理**
    - `hakimi-network.js` 在官方主入口执行前加载已保存的代理配置，设置后台环境变量和本机 Electron session；配置页保存后由用户选择重启。关闭时恢复外部原始环境，Remote SSH 窗口不修改本机配置及独立 SSH session。旧免 TUN 模块及其裁剪符号继续保持移除。
+7. **禁止多份复制地区解锁核心与无限堆叠老版本兼容**
+   - **单源维护（Single Source of Truth）**：Python 地区解锁核心仅在 `payload/dist/region-unlock-core.py` 维护；`payload/dist/meter-ssh.js` 运行时直接加载该文件（已随 `PAYLOAD_FILES` 打包进 `app.asar`），`unlock/agy-cli/agy-patch.py` 与 `linux/hakimi-linux.py` 中的 `BEGIN/END REGION_UNLOCK_CORE` 区块为独立单文件分发的自动同步产物。**禁止手改同步区块或在 `meter-ssh.js` 重新内联副本**；修改核心后须运行 `npm run sync:py`（`npm test` 的 `pretest` 会自动执行，单测强制校验零漂移）。JS 端 ARM64 / x86-64 匹配器同理须保持单遍扫描与共享辅助函数，不重复复制解析逻辑。
+   - **二进制形态滚动兼容窗口（最多保留 2 代）**：地区解锁按二进制控制流「代际形态」而非小版本号演进，仓库内**最多同时保留最近 2 代形态**（最新 1 代 + 上 1 代渠道过渡窗口）。当桌面端、`agy` CLI（含 Homebrew Cask）、Remote SSH 与 VSCode 插件全渠道切至新形态并稳定 2～4 周后，应删除更老代际的兼容分支、候选函数与对应遗留单测（例如全渠道切至 1.5.28+ `selected-tier` 门控并稳定后，淘汰更早的内联 `ValidateAndOnboardAccount` 与旧式后向 `break` 分支），防止历史兼容代码持续膨胀。
 
 ---
 
@@ -39,7 +42,10 @@
 # 编译渲染层 src/renderer/* -> payload/dist/meter-renderer.js
 npm run build:renderer
 
-# 自动重新编译渲染层并运行全部单元测试
+# 同步 Python 地区解锁核心 payload/dist/region-unlock-core.py -> agy-patch.py / hakimi-linux.py
+npm run sync:py
+
+# 自动重新编译渲染层、同步 Python 补丁并运行全部单元测试
 npm test
 
 # 只读健康诊断（官方包隔离、版本同步、ASAR 摘要、codesign、补丁、进程与 agy CLI）
@@ -70,6 +76,7 @@ npm run unlock:cli
 - `set-hakimi-icon.sh`：针对已存在 `/Applications/哈基米.app` 原位替换 `Contents/Resources/icon.icns` 与 `app.asar/icon.png` 并刷新完整性与签名的轻量脚本。
 - `scripts/`：
   - `build-renderer.js`：将 `src/renderer/` 各源文件拼装编译为 `payload/dist/meter-renderer.js`。
+  - `sync-python-patchers.js`：将单一来源的 `payload/dist/region-unlock-core.py` 同步到独立单文件脚本 `unlock/agy-cli/agy-patch.py` 与 `linux/hakimi-linux.py`（支持 `--check` 漂移检查）。
   - `pack-hakimi-asar.js` / `replace-asar-icon.js`：委托 `payload/dist/hakimi-asar-packer.js` 解包官方 `app.asar`、清理遗留注入、写入 4 处 `dist/utils.js` 钩子、`dist/preload.js`（含 Context Meter、Markdown `remark-gfm` `singleTilde: false` 修复与简体中文注入）、Remote SSH 钩子（`dist/remote/bootstrapScript.js`、`dist/remote/remoteManager.js`）及 `dist/updater.js` 模块边界接管包装，支持替换内置 `icon.png`，并输出 Header SHA-256。
   - `build-macos-icon.js`：本地图片转换为 macOS `.icns` 与 `512x512` Dock PNG（默认按透明边缘自适应裁剪 + 圆角遮罩）。
   - `region-unlock.js` / `cli-unlock.js` / `doctor.js`：账号地区解锁 CLI、`agy` CLI 地区解锁 CLI、只读健康诊断工具（含 `hakimi_updater` 与语义化 `hakimiAhead` 版本同步核查）。
@@ -82,7 +89,8 @@ npm run unlock:cli
   - `hakimi-icon-manager.js`：自包含 macOS 图标转换、实时预览渲染（支持圆角遮罩切换）、ASAR `icon.png` 替换、默认图标自动快照与多源还原（只读官方包 → 单槽 `clean-base` 缓存 → 本地快照）、APFS CoW 沙盒校验及复用的脱离式冷替换编排（`scripts/build-macos-icon.js` 与 `scripts/replace-asar-icon.js` 均委托于本模块）。
   - `hakimi-updater.js`：双源静默检测与沙盒试构建状态机、不兼容版本跳过与仅哈基米升级回退（缺少官方底包 URL 时去 `x-app-version` 重拉完整清单）、`dist/updater.js` 接管桥接及 macOS 菜单栏更新项同步。
   - `hakimi-upgrade-helper.js`：零外部依赖的脱离式冷替换工作进程（仅用 Node 内置模块），负责官方包守卫、零存活退出屏障、`SingletonLock` 清理、同盘 APFS 原子替换（`.prev` 失败自动回滚）、单槽位 `clean-base` 缓存晋升与干净环境 `open -n` 拉起（同时服务于双源自更新与应用内换图标，通过 `job.resultPath` 隔离结果回执）。
-  - `binary-utils.js`：公共 Go `.gopclntab` 符号定位与 ARM64 `ValidateAndOnboardAccount` 分析工具。
+  - `binary-utils.js`：公共 Go `.gopclntab` 符号定位与单遍自适应 ARM64 地区解锁分析工具（兼容旧式后向循环与 1.5.28+ `checkFreeTierEligibility` `selected-tier` 门控）。
+  - `region-unlock-core.py`：Python 版地区解锁单一源码核心（ELF64 / `.gopclntab` PIE 解析 + 单遍自适应 x86-64 / ARM64 分析），随 `app.asar` 打包供 `meter-ssh.js` 直接加载，并由 `scripts/sync-python-patchers.js` 同步到 `agy-patch.py` 与 `hakimi-linux.py`。
   - `modular-installer.js` / `modules-config.js`：`app.asar` 注入代码生成（含 Markdown `remark-gfm` `singleTilde: false` 预加载钩子 `generateMarkdownPreloadCode`）与状态目录持久化工具（含 `cleanupStaleSingletonLock()`、`inspectDiskModules().markdownFixReady` 与语义化 `checkAppVersionSync()`）。
   - `meter-region-unlock.js`：自适应 Mach-O `__TEXT` + Go `.gopclntab`（`0xFFFFFFF1` / `0xFFFFFFF0`）符号解析器，定位 `authclient.ValidateAndOnboardAccount` 并修补 `"free-tier"` 分支。
   - `meter-cli-unlock.js`（与 `unlock/agy-cli/agy-patch.py`）：macOS ARM64 Mach-O 与 Linux ELF64（`x86-64` PIE & `arm64`）`agy` CLI 自适应地区解锁。

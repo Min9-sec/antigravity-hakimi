@@ -1050,3 +1050,17 @@ test('Node, agy-patch.py, and hakimi-linux.py all support 1.5.28+ x86-64 selecte
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Python region-unlock core is single-sourced, in PAYLOAD_FILES, and synced with zero drift across all consumers', () => {
+  const { PAYLOAD_FILES } = require(path.join(ROOT, 'scripts', 'pack-hakimi-asar.js'));
+  const { syncPythonPatchers } = require(path.join(ROOT, 'scripts', 'sync-python-patchers.js'));
+  const sshMod = require(path.join(ROOT, 'payload', 'dist', 'meter-ssh.js'));
+
+  assert.equal(PAYLOAD_FILES.includes('region-unlock-core.py'), true);
+  const check = syncPythonPatchers({ check: true });
+  assert.equal(check.ok, true, `Python patchers drifted: ${check.drifted.join(', ')}`);
+  assert.deepEqual(check.drifted, []);
+
+  const coreSrc = fs.readFileSync(path.join(ROOT, 'payload', 'dist', 'region-unlock-core.py'), 'utf8').trimEnd();
+  assert.equal(sshMod.getRemotePythonPatcherSource().includes(coreSrc), true);
+});

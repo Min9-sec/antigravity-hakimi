@@ -7,7 +7,8 @@
   },
   "scripts": {
     "build:renderer": "node scripts/build-renderer.js",
-    "pretest": "node scripts/build-renderer.js",
+    "sync:py": "node scripts/sync-python-patchers.js",
+    "pretest": "node scripts/build-renderer.js && node scripts/sync-python-patchers.js",
     "test": "node --test test/*.test.js",
     "build:hakimi": "bash ./build-hakimi.sh",
     "set-icon": "bash ./set-hakimi-icon.sh",

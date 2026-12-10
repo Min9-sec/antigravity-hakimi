@@ -181,11 +181,12 @@ function findElfGoFunctions(buf, elf, targetSuffixes, options = {}) {
   });
 }
 
-function decodeX64JneOrJmp(buf, off, fnEnd) {
+function decodeX64CondOrJmp(buf, off, fnEnd, jccOp) {
   if (off + 2 > fnEnd) return null;
   const b0 = buf[off];
   const b1 = buf[off + 1];
-  if (b0 === 0x0f && b1 === 0x85 && off + 6 <= fnEnd) {
+  const shortOp = jccOp - 0x10;
+  if (b0 === 0x0f && b1 === jccOp && off + 6 <= fnEnd) {
     const rel32 = buf.readInt32LE(off + 2);
     const patched = Buffer.alloc(6);
     patched[0] = 0x90;
@@ -201,42 +202,9 @@ function decodeX64JneOrJmp(buf, off, fnEnd) {
     const rel32 = buf.readInt32LE(off + 1);
     return { len: 6, state: 'patched', target: off + 5 + rel32, patched: Buffer.from(buf.subarray(off, off + 6)) };
   }
-  if (b0 === 0x75) {
+  if (b0 === shortOp) {
     const rel8 = buf.readInt8(off + 1);
-    const patched = Buffer.from([0xeb, buf[off + 1]]);
-    return { len: 2, state: 'unpatched', target: off + 2 + rel8, patched };
-  }
-  if (b0 === 0xeb) {
-    const rel8 = buf.readInt8(off + 1);
-    return { len: 2, state: 'patched', target: off + 2 + rel8, patched: Buffer.from(buf.subarray(off, off + 2)) };
-  }
-  return null;
-}
-
-function decodeX64JeOrJmp(buf, off, fnEnd) {
-  if (off + 2 > fnEnd) return null;
-  const b0 = buf[off];
-  const b1 = buf[off + 1];
-  if (b0 === 0x0f && b1 === 0x84 && off + 6 <= fnEnd) {
-    const rel32 = buf.readInt32LE(off + 2);
-    const patched = Buffer.alloc(6);
-    patched[0] = 0x90;
-    patched[1] = 0xe9;
-    patched.writeInt32LE(rel32, 2);
-    return { len: 6, state: 'unpatched', target: off + 6 + rel32, patched };
-  }
-  if (b0 === 0x90 && b1 === 0xe9 && off + 6 <= fnEnd) {
-    const rel32 = buf.readInt32LE(off + 2);
-    return { len: 6, state: 'patched', target: off + 6 + rel32, patched: Buffer.from(buf.subarray(off, off + 6)) };
-  }
-  if (b0 === 0xe9 && off + 6 <= fnEnd && buf[off + 5] === 0x90) {
-    const rel32 = buf.readInt32LE(off + 1);
-    return { len: 6, state: 'patched', target: off + 5 + rel32, patched: Buffer.from(buf.subarray(off, off + 6)) };
-  }
-  if (b0 === 0x74) {
-    const rel8 = buf.readInt8(off + 1);
-    const patched = Buffer.from([0xeb, buf[off + 1]]);
-    return { len: 2, state: 'unpatched', target: off + 2 + rel8, patched };
+    return { len: 2, state: 'unpatched', target: off + 2 + rel8, patched: Buffer.from([0xeb, buf[off + 1]]) };
   }
   if (b0 === 0xeb) {
     const rel8 = buf.readInt8(off + 1);
@@ -262,10 +230,7 @@ function skipX64AlignNops(buf, off, limit, allowSingle90 = false) {
       const modrm = buf[p + 2];
       const mod = (modrm >> 6) & 3;
       const rm = modrm & 7;
-      let len = 3;
-      if (mod !== 3 && rm === 4) len += 1;
-      if (mod === 1) len += 1;
-      else if (mod === 2) len += 4;
+      const len = 3 + (mod !== 3 && rm === 4 ? 1 : 0) + (mod === 1 ? 1 : mod === 2 ? 4 : 0);
       if (p + len <= limit) {
         pos = p + len;
         continue;
@@ -286,131 +251,112 @@ function isX64EarlyReturnNil(buf, pos, fnEnd) {
     if (b0 === 0xc3) return hasZeroEax;
     if (b0 === 0xc9 || b0 === 0x5d || b0 === 0x90) {
       i += 1;
-      continue;
-    }
-    if (b0 === 0x66 && i + 1 < limit && buf[i + 1] === 0x90) {
+    } else if (b0 === 0x66 && i + 1 < limit && buf[i + 1] === 0x90) {
       i += 2;
-      continue;
-    }
-    if ((b0 === 0x31 || b0 === 0x33) && i + 1 < limit && buf[i + 1] === 0xc0) {
+    } else if ((b0 === 0x31 || b0 === 0x33) && i + 1 < limit && buf[i + 1] === 0xc0) {
       hasZeroEax = true;
       i += 2;
-      continue;
-    }
-    if (
-      b0 === 0xb8 &&
-      i + 5 <= limit &&
-      buf[i + 1] === 0x00 &&
-      buf[i + 2] === 0x00 &&
-      buf[i + 3] === 0x00 &&
-      buf[i + 4] === 0x00
-    ) {
+    } else if (b0 === 0xb8 && i + 5 <= limit && buf.readUInt32LE(i + 1) === 0) {
       hasZeroEax = true;
       i += 5;
-      continue;
-    }
-    if (b0 === 0x48 && i + 4 <= limit && buf[i + 1] === 0x83 && buf[i + 2] === 0xc4) {
+    } else if (b0 === 0x48 && i + 4 <= limit && buf[i + 1] === 0x83 && buf[i + 2] === 0xc4) {
       i += 4;
-      continue;
-    }
-    if (b0 === 0x48 && i + 7 <= limit && buf[i + 1] === 0x81 && buf[i + 2] === 0xc4) {
+    } else if (b0 === 0x48 && i + 7 <= limit && buf[i + 1] === 0x81 && buf[i + 2] === 0xc4) {
       i += 7;
-      continue;
-    }
-    if (b0 === 0x48 && i + 5 <= limit && buf[i + 1] === 0x8b && buf[i + 2] === 0x6c && buf[i + 3] === 0x24) {
+    } else if (b0 === 0x48 && i + 5 <= limit && buf[i + 1] === 0x8b && buf[i + 2] === 0x6c && buf[i + 3] === 0x24) {
       i += 5;
-      continue;
-    }
-    if (b0 === 0x48 && i + 8 <= limit && buf[i + 1] === 0x8b && buf[i + 2] === 0xac && buf[i + 3] === 0x24) {
+    } else if (b0 === 0x48 && i + 8 <= limit && buf[i + 1] === 0x8b && buf[i + 2] === 0xac && buf[i + 3] === 0x24) {
       i += 8;
-      continue;
+    } else {
+      return false;
     }
-    return false;
   }
   return false;
 }
 
-function analyzeX64SelectedTierGate(buf, fnStart, fnEnd, fnName, allowed, hasFreeTieConst) {
+function matchX64CmpR(buf, q) {
+  if (buf[q] === 0x80 && (buf[q + 1] & 0xf8) === 0x78 && buf[q + 2] === 0x08 && buf[q + 3] === 0x72) return q + 4;
+  if (buf[q] === 0x80 && buf[q + 1] === 0x7c && buf[q + 3] === 0x08 && buf[q + 4] === 0x72) return q + 5;
+  return -1;
+}
+
+function findX64LoopExits(buf, loopTop, limitOff, minDest, fnEnd) {
+  const exits = [];
+  const end = Math.min(limitOff, loopTop + 0x48) - 2;
+  for (let r = loopTop; r < end; r++) {
+    let dest = null;
+    if (buf[r] === 0x0f && buf[r + 1] >= 0x80 && buf[r + 1] <= 0x8f && r + 6 <= fnEnd) {
+      dest = r + 6 + buf.readInt32LE(r + 2);
+    } else if (buf[r] >= 0x70 && buf[r] <= 0x7f) {
+      dest = r + 2 + buf.readInt8(r + 1);
+    }
+    if (dest !== null && dest >= minDest && dest < fnEnd) exits.push(dest);
+  }
+  return exits;
+}
+
+function buildX64RegionResult(buf, fnName, fnStart, fnEnd, cmpOffset, jOff, jLen, state, targetOffset, patched, allowedCount, hasFreeTieConst) {
+  return {
+    ok: true,
+    arch: 'x86-64',
+    status: state,
+    fnName,
+    fnStart,
+    fnEnd,
+    cmpOffset,
+    branchOffset: jOff,
+    branchLength: jLen,
+    targetOffset,
+    currentBytes: Buffer.from(buf.subarray(jOff, jOff + jLen)),
+    patchedBytes: patched,
+    allowedTiersCount: allowedCount,
+    hasFreeTieConst,
+  };
+}
+
+function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
+  const hasFreeTieConst = buf.indexOf(FREE_TIE_BYTES, fnStart) >= fnStart && buf.indexOf(FREE_TIE_BYTES, fnStart) < fnEnd;
+  const checkFn = isCheckFreeTierFn(fnName);
+  const candidates = [];
   const forwardLoops = [];
-  const seenP = new Set();
+  const seenJOff = new Set();
+
   for (let p = fnStart; p < fnEnd - 24; p++) {
     let cmpLen = 0;
     if ((buf[p] === 0x48 || buf[p] === 0x49) && buf[p + 1] === 0x83 && (buf[p + 2] & 0xf8) === 0xf8 && buf[p + 3] === 0x09) {
       cmpLen = 4;
-    } else if (
-      buf[p] === 0x83 &&
-      (buf[p + 1] & 0xf8) === 0xf8 &&
-      buf[p + 2] === 0x09 &&
-      !(p > fnStart && (buf[p - 1] === 0x48 || buf[p - 1] === 0x49))
-    ) {
+    } else if (buf[p] === 0x83 && (buf[p + 1] & 0xf8) === 0xf8 && buf[p + 2] === 0x09 && !(p > fnStart && (buf[p - 1] === 0x48 || buf[p - 1] === 0x49))) {
       cmpLen = 3;
     } else {
       continue;
     }
-    if (seenP.has(p)) continue;
 
     const jOff = p + cmpLen;
-    if (jOff + 2 > fnEnd) continue;
-    let jLen = 0;
-    let F = null;
-    if (buf[jOff] === 0x0f && buf[jOff + 1] === 0x85 && jOff + 6 <= fnEnd) {
-      jLen = 6;
-      F = jOff + 6 + buf.readInt32LE(jOff + 2);
-    } else if (buf[jOff] === 0x75) {
-      jLen = 2;
-      F = jOff + 2 + buf.readInt8(jOff + 1);
-    } else {
-      continue;
-    }
-    if (F <= jOff + jLen || F > Math.min(fnEnd - 2, p + 0x60)) continue;
+    if (seenJOff.has(jOff)) continue;
+    const br = decodeX64CondOrJmp(buf, jOff, fnEnd, 0x85);
+    if (!br) continue;
 
-    const afterBr = jOff + jLen;
+    const afterBr = jOff + br.len;
     const freeIdx = buf.indexOf(FREE_TIE_BYTES, afterBr);
     if (freeIdx < 0 || freeIdx > afterBr + 16) continue;
 
-    let loopBack = null;
-    let loopAfter = null;
-    const tailScanEnd = Math.min(fnEnd - 6, F);
-    for (let q = freeIdx + 8; q < tailScanEnd; q++) {
-      let nextQ = -1;
-      if (buf[q] === 0x80 && (buf[q + 1] & 0xf8) === 0x78 && buf[q + 2] === 0x08 && buf[q + 3] === 0x72) {
-        nextQ = q + 4;
-      } else if (buf[q] === 0x80 && buf[q + 1] === 0x7c && buf[q + 3] === 0x08 && buf[q + 4] === 0x72) {
-        nextQ = q + 5;
-      }
-      if (nextQ < 0 || nextQ + 2 > fnEnd) continue;
-      nextQ = skipX64AlignNops(buf, nextQ, Math.min(fnEnd, F), true);
-      if (nextQ + 2 > fnEnd) continue;
-
-      let jeT = null;
-      let jneF = null;
-      if (buf[nextQ] === 0x0f && buf[nextQ + 1] === 0x84 && nextQ + 6 <= fnEnd) {
-        jeT = nextQ + 6 + buf.readInt32LE(nextQ + 2);
-      } else if (buf[nextQ] === 0x74) {
-        jeT = nextQ + 2 + buf.readInt8(nextQ + 1);
-      } else if (buf[nextQ] === 0x0f && buf[nextQ + 1] === 0x85 && nextQ + 6 <= fnEnd) {
-        jneF = nextQ + 6 + buf.readInt32LE(nextQ + 2);
-      } else if (buf[nextQ] === 0x75) {
-        jneF = nextQ + 2 + buf.readInt8(nextQ + 1);
-      }
-
-      const backEnd = Math.min(fnEnd - 2, F + 0x18);
-      if (jeT !== null && jeT >= fnStart && jeT < p) {
-        for (let r = F; r <= backEnd; r++) {
-          if (buf[r] === 0xe9 && r + 5 <= fnEnd && r + 5 + buf.readInt32LE(r + 1) === jeT) {
-            loopBack = jeT;
-            loopAfter = r + 5;
-            break;
-          }
-          if (buf[r] === 0xeb && r + 2 <= fnEnd && r + 2 + buf.readInt8(r + 1) === jeT) {
-            loopBack = jeT;
-            loopAfter = r + 2;
-            break;
-          }
-        }
-        if (loopBack !== null) break;
-      } else if (jneF === F) {
-        for (let r = F; r <= backEnd; r++) {
+    // 1.5.28+ forward-skip "free-tier" check inside checkFreeTierEligibility
+    if (checkFn && br.state === 'unpatched' && br.target > afterBr && br.target <= Math.min(fnEnd - 2, p + 0x60)) {
+      const F = br.target;
+      let loopBack = null;
+      let loopAfter = null;
+      for (let q = freeIdx + 8; q < Math.min(fnEnd - 6, F); q++) {
+        let nextQ = matchX64CmpR(buf, q);
+        if (nextQ < 0 || nextQ + 2 > fnEnd) continue;
+        nextQ = skipX64AlignNops(buf, nextQ, Math.min(fnEnd, F), true);
+        if (nextQ + 2 > fnEnd) continue;
+        const jeT = buf[nextQ] === 0x0f && buf[nextQ + 1] === 0x84 && nextQ + 6 <= fnEnd
+          ? nextQ + 6 + buf.readInt32LE(nextQ + 2)
+          : buf[nextQ] === 0x74 ? nextQ + 2 + buf.readInt8(nextQ + 1) : null;
+        const jneF = buf[nextQ] === 0x0f && buf[nextQ + 1] === 0x85 && nextQ + 6 <= fnEnd
+          ? nextQ + 6 + buf.readInt32LE(nextQ + 2)
+          : buf[nextQ] === 0x75 ? nextQ + 2 + buf.readInt8(nextQ + 1) : null;
+        for (let r = F; r <= Math.min(fnEnd - 2, F + 0x18); r++) {
           let bt = null;
           let bend = null;
           if (buf[r] === 0xe9 && r + 5 <= fnEnd) {
@@ -420,7 +366,7 @@ function analyzeX64SelectedTierGate(buf, fnStart, fnEnd, fnName, allowed, hasFre
             bt = r + 2 + buf.readInt8(r + 1);
             bend = r + 2;
           }
-          if (bt !== null && bt >= fnStart && bt < p) {
+          if (bt !== null && ((jeT !== null && jeT >= fnStart && jeT < p && bt === jeT) || (jneF === F && bt >= fnStart && bt < p))) {
             loopBack = bt;
             loopAfter = bend;
             break;
@@ -428,134 +374,20 @@ function analyzeX64SelectedTierGate(buf, fnStart, fnEnd, fnName, allowed, hasFre
         }
         if (loopBack !== null) break;
       }
-    }
-    if (loopBack === null) continue;
-
-    const exitDests = [];
-    const loopScanEnd = Math.min(p, loopBack + 0x48);
-    for (let r = loopBack; r < loopScanEnd - 2; r++) {
-      let dest = null;
-      if (buf[r] === 0x0f && buf[r + 1] >= 0x80 && buf[r + 1] <= 0x8f && r + 6 <= fnEnd) {
-        dest = r + 6 + buf.readInt32LE(r + 2);
-      } else if (buf[r] >= 0x70 && buf[r] <= 0x7f) {
-        dest = r + 2 + buf.readInt8(r + 1);
+      if (loopBack !== null) {
+        const exits = findX64LoopExits(buf, loopBack, p, loopAfter, fnEnd);
+        if (exits.length > 0) {
+          seenJOff.add(jOff);
+          forwardLoops.push(Math.min(...exits));
+        }
       }
-      if (dest !== null && dest >= loopAfter && dest < fnEnd) {
-        exitDests.push(dest);
-      }
-    }
-    if (exitDests.length === 0) continue;
-
-    seenP.add(p);
-    forwardLoops.push({ p, F, loopBack, loopEnd: Math.min(...exitDests) });
-  }
-
-  if (forwardLoops.length === 0) return null;
-  if (forwardLoops.length > 1) {
-    return {
-      ok: false,
-      status: 'ambiguous',
-      code: 'AMBIGUOUS_MATCH',
-      fnName,
-      error: `在 ${fnName} 中命中 ${forwardLoops.length} 处 x86-64 前向 free-tier 候选循环`,
-    };
-  }
-
-  const { loopEnd } = forwardLoops[0];
-  const gateScanEnd = Math.min(fnEnd - 5, loopEnd + 0x120);
-  const gates = [];
-  const seenGate = new Set();
-  for (let q = loopEnd; q < gateScanEnd; q++) {
-    if ((buf[q] !== 0x48 && buf[q] !== 0x4d) || buf[q + 1] !== 0x85) continue;
-    const modrm = buf[q + 2];
-    if ((modrm & 0xc0) !== 0xc0 || ((modrm >> 3) & 7) !== (modrm & 7)) continue;
-
-    let jOff = q + 3;
-    let br = decodeX64JeOrJmp(buf, jOff, fnEnd);
-    if (!br) {
-      jOff = skipX64AlignNops(buf, jOff, Math.min(fnEnd, jOff + 16), false);
-      br = decodeX64JeOrJmp(buf, jOff, fnEnd);
-    }
-    if (!br || seenGate.has(jOff)) continue;
-    if (br.target <= jOff + br.len + 0x10 || br.target >= fnEnd) continue;
-    if (!isX64EarlyReturnNil(buf, br.target, fnEnd)) continue;
-
-    seenGate.add(jOff);
-    gates.push({ q, jOff, jLen: br.len, state: br.state, target: br.target, patched: br.patched });
-  }
-
-  if (gates.length === 0) return null;
-  if (gates.length > 1) {
-    return {
-      ok: false,
-      status: 'ambiguous',
-      code: 'AMBIGUOUS_MATCH',
-      fnName,
-      error: `在 ${fnName} 中命中 ${gates.length} 处 x86-64 selected-tier 门控候选分支`,
-    };
-  }
-  if (allowed.some((c) => c.state !== 'unpatched')) {
-    return { ok: false, status: 'corrupted_allowed_tiers', code: 'ALLOWED_TIERS_MODIFIED', fnName, error: '检测到 allowedTiers 循环被意外修改' };
-  }
-
-  const hit = gates[0];
-  return {
-    ok: true,
-    arch: 'x86-64',
-    status: hit.state,
-    fnName,
-    fnStart,
-    fnEnd,
-    cmpOffset: hit.q,
-    branchOffset: hit.jOff,
-    branchLength: hit.jLen,
-    targetOffset: hit.target,
-    currentBytes: Buffer.from(buf.subarray(hit.jOff, hit.jOff + hit.jLen)),
-    patchedBytes: hit.patched,
-    allowedTiersCount: allowed.length,
-    hasFreeTieConst,
-  };
-}
-
-function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
-  const hasFreeTieConst = buf.indexOf(FREE_TIE_BYTES, fnStart) >= fnStart && buf.indexOf(FREE_TIE_BYTES, fnStart) < fnEnd;
-  const candidates = [];
-  const seenJOff = new Set();
-
-  for (let p = fnStart; p < fnEnd - 24; p++) {
-    let cmpLen = 0;
-    if ((buf[p] === 0x48 || buf[p] === 0x49) && buf[p + 1] === 0x83 && (buf[p + 2] & 0xf8) === 0xf8 && buf[p + 3] === 0x09) {
-      cmpLen = 4;
-    } else if (
-      buf[p] === 0x83 &&
-      (buf[p + 1] & 0xf8) === 0xf8 &&
-      buf[p + 2] === 0x09 &&
-      !(p > fnStart && (buf[p - 1] === 0x48 || buf[p - 1] === 0x49))
-    ) {
-      cmpLen = 3;
-    } else {
       continue;
     }
 
-    const jOff = p + cmpLen;
-    if (seenJOff.has(jOff)) continue;
-    const br = decodeX64JneOrJmp(buf, jOff, fnEnd);
-    if (!br) continue;
-
-    const afterBr = jOff + br.len;
-    const freeIdx = buf.indexOf(FREE_TIE_BYTES, afterBr);
-    if (freeIdx < 0 || freeIdx > afterBr + 16) continue;
-
     let tailEnd = null;
     let loopTop = null;
-    const tailScanEnd = Math.min(fnEnd - 6, freeIdx + 0x30);
-    for (let q = freeIdx + 8; q < tailScanEnd; q++) {
-      let nextQ = -1;
-      if (buf[q] === 0x80 && (buf[q + 1] & 0xf8) === 0x78 && buf[q + 2] === 0x08 && buf[q + 3] === 0x72) {
-        nextQ = q + 4;
-      } else if (buf[q] === 0x80 && buf[q + 1] === 0x7c && buf[q + 3] === 0x08 && buf[q + 4] === 0x72) {
-        nextQ = q + 5;
-      }
+    for (let q = freeIdx + 8; q < Math.min(fnEnd - 6, freeIdx + 0x30); q++) {
+      const nextQ = matchX64CmpR(buf, q);
       if (nextQ < 0 || nextQ + 2 > fnEnd) continue;
       let tTarget = null;
       let tEnd = null;
@@ -574,62 +406,55 @@ function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
     }
     if (tailEnd === null || loopTop === null) continue;
 
-    const loopExits = [];
-    const loopScanEnd = Math.min(p, loopTop + 0x48);
-    for (let r = loopTop; r < loopScanEnd - 2; r++) {
-      let dest = null;
-      if (buf[r] === 0x0f && buf[r + 1] >= 0x80 && buf[r + 1] <= 0x8f && r + 6 <= fnEnd) {
-        dest = r + 6 + buf.readInt32LE(r + 2);
-      } else if (buf[r] >= 0x70 && buf[r] <= 0x7f) {
-        dest = r + 2 + buf.readInt8(r + 1);
-      }
-      if (dest !== null && dest >= tailEnd && dest < fnEnd) {
-        loopExits.push({ offset: r, dest });
-      }
-    }
-    if (loopExits.length === 0) continue;
+    const exits = findX64LoopExits(buf, loopTop, p, tailEnd, fnEnd);
+    if (exits.length === 0) continue;
 
-    let immediateBreakTarget = null;
-    if (tailEnd + 2 <= fnEnd && buf[tailEnd] === 0xeb) {
-      immediateBreakTarget = tailEnd + 2 + buf.readInt8(tailEnd + 1);
-    } else if (tailEnd + 5 <= fnEnd && buf[tailEnd] === 0xe9) {
-      immediateBreakTarget = tailEnd + 5 + buf.readInt32LE(tailEnd + 1);
-    }
-
-    const isBreakOnly =
-      immediateBreakTarget !== null && loopExits.some((e) => e.dest === immediateBreakTarget);
-    const isEarlyReturn =
-      !isBreakOnly &&
-      isX64EarlyReturnNil(buf, immediateBreakTarget !== null ? immediateBreakTarget : tailEnd, fnEnd);
-    const isAllowedExit = isBreakOnly || isEarlyReturn;
-    const hasMatchBody =
-      !isAllowedExit &&
-      br.target === loopTop &&
-      loopExits.some((e) => e.dest > tailEnd + 0x10);
+    const immediateBreakTarget = tailEnd + 2 <= fnEnd && buf[tailEnd] === 0xeb
+      ? tailEnd + 2 + buf.readInt8(tailEnd + 1)
+      : tailEnd + 5 <= fnEnd && buf[tailEnd] === 0xe9 ? tailEnd + 5 + buf.readInt32LE(tailEnd + 1) : null;
+    const isBreakOnly = immediateBreakTarget !== null && exits.includes(immediateBreakTarget);
+    const isAllowedExit = isBreakOnly || isX64EarlyReturnNil(buf, immediateBreakTarget ?? tailEnd, fnEnd);
+    const hasMatchBody = !isAllowedExit && br.target === loopTop && exits.some((d) => d > tailEnd + 0x10);
 
     seenJOff.add(jOff);
-    candidates.push({
-      p,
-      jOff,
-      jLen: br.len,
-      state: br.state,
-      target: br.target,
-      patched: br.patched,
-      loopTop,
-      tailEnd,
-      hasMatchBody,
-      isBreakOnly,
-      isEarlyReturn,
-      isAllowedExit,
-    });
+    candidates.push({ p, jOff, jLen: br.len, state: br.state, target: br.target, patched: br.patched, hasMatchBody, isAllowedExit });
   }
 
   const ineligible = candidates.filter((c) => c.hasMatchBody);
   const allowed = candidates.filter((c) => c.isAllowedExit && !c.hasMatchBody);
 
-  if (ineligible.length === 0 && isCheckFreeTierFn(fnName)) {
-    const gateRes = analyzeX64SelectedTierGate(buf, fnStart, fnEnd, fnName, allowed, hasFreeTieConst);
-    if (gateRes) return gateRes;
+  if (ineligible.length === 0 && forwardLoops.length > 0 && checkFn) {
+    if (forwardLoops.length > 1) {
+      return { ok: false, status: 'ambiguous', code: 'AMBIGUOUS_MATCH', fnName, error: `在 ${fnName} 中命中 ${forwardLoops.length} 处 x86-64 前向 free-tier 候选循环` };
+    }
+    const loopEnd = forwardLoops[0];
+    const gates = [];
+    const seenGate = new Set();
+    for (let q = loopEnd; q < Math.min(fnEnd - 5, loopEnd + 0x120); q++) {
+      if ((buf[q] !== 0x48 && buf[q] !== 0x4d) || buf[q + 1] !== 0x85) continue;
+      const modrm = buf[q + 2];
+      if ((modrm & 0xc0) !== 0xc0 || ((modrm >> 3) & 7) !== (modrm & 7)) continue;
+      let jOff = q + 3;
+      let br = decodeX64CondOrJmp(buf, jOff, fnEnd, 0x84);
+      if (!br) {
+        jOff = skipX64AlignNops(buf, jOff, Math.min(fnEnd, jOff + 16), false);
+        br = decodeX64CondOrJmp(buf, jOff, fnEnd, 0x84);
+      }
+      if (!br || seenGate.has(jOff) || br.target <= jOff + br.len + 0x10 || br.target >= fnEnd) continue;
+      if (!isX64EarlyReturnNil(buf, br.target, fnEnd)) continue;
+      seenGate.add(jOff);
+      gates.push({ q, jOff, jLen: br.len, state: br.state, target: br.target, patched: br.patched });
+    }
+    if (gates.length > 1) {
+      return { ok: false, status: 'ambiguous', code: 'AMBIGUOUS_MATCH', fnName, error: `在 ${fnName} 中命中 ${gates.length} 处 x86-64 selected-tier 门控候选分支` };
+    }
+    if (gates.length === 1) {
+      if (allowed.some((c) => c.state !== 'unpatched')) {
+        return { ok: false, status: 'corrupted_allowed_tiers', code: 'ALLOWED_TIERS_MODIFIED', fnName, error: '检测到 allowedTiers 循环被意外修改' };
+      }
+      const g = gates[0];
+      return buildX64RegionResult(buf, fnName, fnStart, fnEnd, g.q, g.jOff, g.jLen, g.state, g.target, g.patched, allowed.length, hasFreeTieConst);
+    }
   }
 
   if (ineligible.length === 0) {
@@ -643,22 +468,7 @@ function analyzeX64RegionInRange(buf, fnStart, fnEnd, fnName) {
   }
 
   const hit = ineligible[0];
-  return {
-    ok: true,
-    arch: 'x86-64',
-    status: hit.state,
-    fnName,
-    fnStart,
-    fnEnd,
-    cmpOffset: hit.p,
-    branchOffset: hit.jOff,
-    branchLength: hit.jLen,
-    targetOffset: hit.target,
-    currentBytes: Buffer.from(buf.subarray(hit.jOff, hit.jOff + hit.jLen)),
-    patchedBytes: hit.patched,
-    allowedTiersCount: allowed.length,
-    hasFreeTieConst,
-  };
+  return buildX64RegionResult(buf, fnName, fnStart, fnEnd, hit.p, hit.jOff, hit.jLen, hit.state, hit.target, hit.patched, allowed.length, hasFreeTieConst);
 }
 
 function analyzeElfRegionUnlock(filePathOrBuf) {
@@ -745,548 +555,13 @@ function patchElfBinaryFile(filePath) {
 // 2. Embedded Self-Contained Python3 Remote ELF64 Region Patcher & Bootstrap Decorator
 // ============================================================================
 
+const REGION_UNLOCK_CORE_PY_PATH = path.join(__dirname, 'region-unlock-core.py');
+
 function getRemotePythonPatcherSource() {
+  const core = fs.readFileSync(REGION_UNLOCK_CORE_PY_PATH, 'utf8').trimEnd();
   return `import json, os, struct, sys
 
-FREE_TIE = bytes.fromhex("667265652d746965")
-
-def sxt(v, bits):
-    m = 1 << (bits - 1)
-    return (v & (m - 1)) - (v & m)
-
-def cstr(b, off, lim=2048):
-    if off < 0 or off >= len(b):
-        return ""
-    e = b.find(b"\\x00", off, min(len(b), off + lim))
-    if e < 0:
-        e = min(len(b), off + lim)
-    return b[off:e].decode("utf-8", "replace")
-
-def parse_elf64(b):
-    if len(b) < 64 or b[:4] != b"\\x7fELF" or b[4] != 2 or b[5] != 1:
-        raise RuntimeError("not ELF64 LE")
-    em = struct.unpack_from("<H", b, 18)[0]
-    arch = "x86-64" if em == 62 else ("arm64" if em == 183 else None)
-    if not arch:
-        raise RuntimeError(f"unsupported arch {em}")
-    shoff = struct.unpack_from("<Q", b, 40)[0]
-    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 58)
-    shstr_off = struct.unpack_from("<Q", b, shoff + shstrndx * shentsize + 24)[0]
-    secs = []
-    by_name = {}
-    for idx in range(shnum):
-        o = shoff + idx * shentsize
-        if o + 64 > len(b):
-            break
-        sn, st, sf, sa, so, ss = struct.unpack_from("<IIQQQQ", b, o)
-        nm = cstr(b, shstr_off + sn, 256)
-        sec = (nm, sa, so, ss)
-        secs.append(sec)
-        if nm and nm not in by_name:
-            by_name[nm] = sec
-    if ".text" not in by_name:
-        raise RuntimeError("missing .text")
-    return arch, by_name[".text"], by_name.get(".rela.dyn"), secs
-
-def find_go_funcs(b, arch, text_sec, rela_sec, secs, targets):
-    _, tva, toff, tsz = text_sec
-    minlc = 4 if arch == "arm64" else 1
-    for mg in (bytes([0xf1, 0xff, 0xff, 0xff, 0, 0, minlc, 8]), bytes([0xf0, 0xff, 0xff, 0xff, 0, 0, minlc, 8])):
-        pos = 0
-        while True:
-            i = b.find(mg, pos)
-            if i < 0:
-                break
-            pos = i + 4
-            if i + 72 > len(b):
-                continue
-            nfunc = struct.unpack_from("<Q", b, i + 8)[0]
-            tstart = struct.unpack_from("<Q", b, i + 24)[0]
-            fn_off = struct.unpack_from("<Q", b, i + 32)[0]
-            pcln_off = struct.unpack_from("<Q", b, i + 64)[0]
-            if not (1 <= nfunc < 5000000):
-                continue
-            ft = i + pcln_off
-            fnm = i + fn_off
-            if pcln_off <= 0 or fn_off <= 0 or ft + (nfunc + 1) * 8 > len(b) or fnm >= len(b):
-                continue
-            go_tva = tva
-            if tva <= tstart < tva + tsz:
-                go_tva = tstart
-            elif rela_sec and rela_sec[3] >= 24:
-                pcln_va = i
-                for _, sa, so, ss in secs:
-                    if ss > 0 and sa > 0 and so <= i < so + ss:
-                        pcln_va = sa + (i - so)
-                        break
-                _, _, roff, rsz = rela_sec
-                rend = min(len(b), roff + rsz)
-                ndl = struct.pack("<Q", pcln_va)
-                p = roff
-                found_va = None
-                while p < rend:
-                    hit = b.find(ndl, p, rend)
-                    if hit < 0:
-                        break
-                    p = hit + 8
-                    if (hit - roff) % 24 != 16:
-                        continue
-                    mva = struct.unpack_from("<Q", b, hit - 16)[0]
-                    cands = {}
-                    def scan_r(s, e):
-                        for q in range(s, e - 23, 24):
-                            ro, _, ra = struct.unpack_from("<QQq", b, q)
-                            if mva <= ro < mva + 0x160 and tva <= ra < tva + tsz:
-                                cands[ra] = cands.get(ra, 0) + 1
-                    scan_r(max(roff, hit - 16 - 24 * 64), min(rend, hit - 16 + 24 * 128))
-                    if not cands:
-                        scan_r(roff, rend)
-                    if cands:
-                        found_va = sorted(cands.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
-                        break
-                if found_va is not None:
-                    go_tva = found_va
-            go_toff = toff + (go_tva - tva)
-            found = {}
-            for k in range(nfunc):
-                eo, fo = struct.unpack_from("<II", b, ft + k * 8)
-                frec = ft + fo
-                if frec + 8 > len(b):
-                    continue
-                no = struct.unpack_from("<i", b, frec + 4)[0]
-                if no < 0 or fnm + no >= len(b):
-                    continue
-                nm = cstr(b, fnm + no)
-                for suf in targets:
-                    if suf not in found and (nm == suf or nm.endswith("/" + suf) or nm.endswith("." + suf)):
-                        neo = struct.unpack_from("<I", b, ft + (k + 1) * 8)[0]
-                        found[suf] = (nm, eo, neo, go_toff + eo, go_toff + neo, go_tva + eo)
-            return found
-    return None
-
-def is_check_free_tier_fn(fn_name):
-    s = str(fn_name or "")
-    return s == "authclient.checkFreeTierEligibility" or s.endswith("/authclient.checkFreeTierEligibility") or s.endswith(".checkFreeTierEligibility")
-
-def skip_x64_align_nops(b, off, lim, allow_single_90=False):
-    pos = off
-    while pos < lim:
-        p = pos
-        has66 = False
-        while p < lim and b[p] == 0x66:
-            has66 = True
-            p += 1
-        if p < lim and b[p] == 0x90 and (has66 or allow_single_90):
-            pos = p + 1
-            continue
-        if p + 2 < lim and b[p] == 0x0f and b[p+1] == 0x1f:
-            modrm = b[p+2]
-            mod, rm = (modrm >> 6) & 3, modrm & 7
-            ln = 3 + (1 if mod != 3 and rm == 4 else 0) + (1 if mod == 1 else (4 if mod == 2 else 0))
-            if p + ln <= lim:
-                pos = p + ln
-                continue
-        break
-    return pos
-
-def decode_x64_je_or_jmp(b, off, fn_e):
-    if off + 2 > fn_e:
-        return None
-    b0, b1 = b[off], b[off+1]
-    if b0 == 0x0f and b1 == 0x84 and off + 6 <= fn_e:
-        r32 = struct.unpack_from("<i", b, off + 2)[0]
-        return 6, "unpatched", off + 6 + r32, b"\\x90\\xe9" + bytes(b[off+2:off+6])
-    if b0 == 0x90 and b1 == 0xe9 and off + 6 <= fn_e:
-        r32 = struct.unpack_from("<i", b, off + 2)[0]
-        return 6, "patched", off + 6 + r32, bytes(b[off:off+6])
-    if b0 == 0xe9 and off + 6 <= fn_e and b[off+5] == 0x90:
-        r32 = struct.unpack_from("<i", b, off + 1)[0]
-        return 6, "patched", off + 5 + r32, bytes(b[off:off+6])
-    if b0 == 0x74:
-        r8 = struct.unpack_from("<b", b, off + 1)[0]
-        return 2, "unpatched", off + 2 + r8, bytes([0xeb, b[off+1]])
-    if b0 == 0xeb:
-        r8 = struct.unpack_from("<b", b, off + 1)[0]
-        return 2, "patched", off + 2 + r8, bytes(b[off:off+2])
-    return None
-
-def is_x64_early_ret_nil(b, pos, fn_e):
-    if pos is None or pos < 0 or pos >= fn_e:
-        return False
-    lim = min(fn_e, pos + 0x20)
-    i = pos
-    has_zero = False
-    while i < lim:
-        b0 = b[i]
-        if b0 == 0xc3:
-            return has_zero
-        if b0 in (0xc9, 0x5d, 0x90):
-            i += 1
-            continue
-        if b0 == 0x66 and i + 1 < lim and b[i+1] == 0x90:
-            i += 2
-            continue
-        if b0 in (0x31, 0x33) and i + 1 < lim and b[i+1] == 0xc0:
-            has_zero = True
-            i += 2
-            continue
-        if b0 == 0xb8 and i + 5 <= lim and b[i+1] == 0 and b[i+2] == 0 and b[i+3] == 0 and b[i+4] == 0:
-            has_zero = True
-            i += 5
-            continue
-        if b0 == 0x48 and i + 4 <= lim and b[i+1] == 0x83 and b[i+2] == 0xc4:
-            i += 4
-            continue
-        if b0 == 0x48 and i + 7 <= lim and b[i+1] == 0x81 and b[i+2] == 0xc4:
-            i += 7
-            continue
-        if b0 == 0x48 and i + 5 <= lim and b[i+1] == 0x8b and b[i+2] == 0x6c and b[i+3] == 0x24:
-            i += 5
-            continue
-        if b0 == 0x48 and i + 8 <= lim and b[i+1] == 0x8b and b[i+2] == 0xac and b[i+3] == 0x24:
-            i += 8
-            continue
-        return False
-    return False
-
-def analyze_x64_selected_gate(b, fn_s, fn_e, alw):
-    fwd_loops = []
-    seen_p = set()
-    for p in range(fn_s, fn_e - 24):
-        if (b[p] in (0x48, 0x49)) and b[p+1] == 0x83 and (b[p+2] & 0xf8) == 0xf8 and b[p+3] == 0x09:
-            clen = 4
-        elif b[p] == 0x83 and (b[p+1] & 0xf8) == 0xf8 and b[p+2] == 0x09 and not (p > fn_s and b[p-1] in (0x48, 0x49)):
-            clen = 3
-        else:
-            continue
-        if p in seen_p:
-            continue
-        jo = p + clen
-        if jo + 2 > fn_e:
-            continue
-        if b[jo] == 0x0f and b[jo+1] == 0x85 and jo + 6 <= fn_e:
-            jlen, F = 6, jo + 6 + struct.unpack_from("<i", b, jo + 2)[0]
-        elif b[jo] == 0x75:
-            jlen, F = 2, jo + 2 + struct.unpack_from("<b", b, jo + 1)[0]
-        else:
-            continue
-        if not (jo + jlen < F <= min(fn_e - 2, p + 0x60)):
-            continue
-        fi = b.find(FREE_TIE, jo + jlen, min(fn_e, jo + jlen + 24))
-        if fi < 0:
-            continue
-        lback, lafter = None, None
-        for q in range(fi + 8, min(fn_e - 6, F)):
-            nq = -1
-            if b[q] == 0x80 and (b[q+1] & 0xf8) == 0x78 and b[q+2] == 0x08 and b[q+3] == 0x72:
-                nq = q + 4
-            elif b[q] == 0x80 and b[q+1] == 0x7c and b[q+3] == 0x08 and b[q+4] == 0x72:
-                nq = q + 5
-            if nq < 0 or nq + 2 > fn_e:
-                continue
-            nq = skip_x64_align_nops(b, nq, min(fn_e, F), True)
-            if nq + 2 > fn_e:
-                continue
-            je_t, jne_f = None, None
-            if b[nq] == 0x0f and b[nq+1] == 0x84 and nq + 6 <= fn_e:
-                je_t = nq + 6 + struct.unpack_from("<i", b, nq + 2)[0]
-            elif b[nq] == 0x74:
-                je_t = nq + 2 + struct.unpack_from("<b", b, nq + 1)[0]
-            elif b[nq] == 0x0f and b[nq+1] == 0x85 and nq + 6 <= fn_e:
-                jne_f = nq + 6 + struct.unpack_from("<i", b, nq + 2)[0]
-            elif b[nq] == 0x75:
-                jne_f = nq + 2 + struct.unpack_from("<b", b, nq + 1)[0]
-            bend_lim = min(fn_e - 2, F + 0x18)
-            if je_t is not None and fn_s <= je_t < p:
-                for r in range(F, bend_lim + 1):
-                    if b[r] == 0xe9 and r + 5 <= fn_e and r + 5 + struct.unpack_from("<i", b, r + 1)[0] == je_t:
-                        lback, lafter = je_t, r + 5
-                        break
-                    if b[r] == 0xeb and r + 2 <= fn_e and r + 2 + struct.unpack_from("<b", b, r + 1)[0] == je_t:
-                        lback, lafter = je_t, r + 2
-                        break
-                if lback is not None:
-                    break
-            elif jne_f == F:
-                for r in range(F, bend_lim + 1):
-                    bt, ba = None, None
-                    if b[r] == 0xe9 and r + 5 <= fn_e:
-                        bt, ba = r + 5 + struct.unpack_from("<i", b, r + 1)[0], r + 5
-                    elif b[r] == 0xeb and r + 2 <= fn_e:
-                        bt, ba = r + 2 + struct.unpack_from("<b", b, r + 1)[0], r + 2
-                    if bt is not None and fn_s <= bt < p:
-                        lback, lafter = bt, ba
-                        break
-                if lback is not None:
-                    break
-        if lback is None:
-            continue
-        exits = []
-        for r in range(lback, min(p, lback + 0x48) - 2):
-            d = None
-            if b[r] == 0x0f and 0x80 <= b[r+1] <= 0x8f and r + 6 <= fn_e:
-                d = r + 6 + struct.unpack_from("<i", b, r + 2)[0]
-            elif 0x70 <= b[r] <= 0x7f:
-                d = r + 2 + struct.unpack_from("<b", b, r + 1)[0]
-            if d is not None and lafter <= d < fn_e:
-                exits.append(d)
-        if not exits:
-            continue
-        seen_p.add(p)
-        fwd_loops.append(min(exits))
-    if len(fwd_loops) != 1:
-        return None
-    loop_end = fwd_loops[0]
-    gates, seen_g = [], set()
-    for q in range(loop_end, min(fn_e - 5, loop_end + 0x120)):
-        if b[q] not in (0x48, 0x4d) or b[q+1] != 0x85:
-            continue
-        modrm = b[q+2]
-        if (modrm & 0xc0) != 0xc0 or ((modrm >> 3) & 7) != (modrm & 7):
-            continue
-        jo = q + 3
-        br = decode_x64_je_or_jmp(b, jo, fn_e)
-        if br is None:
-            jo = skip_x64_align_nops(b, jo, min(fn_e, jo + 16), False)
-            br = decode_x64_je_or_jmp(b, jo, fn_e)
-        if br is None or jo in seen_g:
-            continue
-        jlen, st, tgt, pbytes = br
-        if tgt <= jo + jlen + 0x10 or tgt >= fn_e:
-            continue
-        if not is_x64_early_ret_nil(b, tgt, fn_e):
-            continue
-        seen_g.add(jo)
-        gates.append((jo, st, pbytes))
-    if len(gates) != 1 or any(c[1] != "unpatched" for c in alw):
-        return None
-    return gates[0]
-
-def analyze_region_x64(b, fn_s, fn_e, fn_name=""):
-    cands = []
-    seen = set()
-    for p in range(fn_s, fn_e - 24):
-        if (b[p] in (0x48, 0x49)) and b[p+1] == 0x83 and (b[p+2] & 0xf8) == 0xf8 and b[p+3] == 0x09:
-            clen = 4
-        elif b[p] == 0x83 and (b[p+1] & 0xf8) == 0xf8 and b[p+2] == 0x09 and not (p > fn_s and b[p-1] in (0x48, 0x49)):
-            clen = 3
-        else:
-            continue
-        jo = p + clen
-        if jo in seen or jo + 2 > fn_e:
-            continue
-        b0, b1 = b[jo], b[jo+1]
-        if b0 == 0x0f and b1 == 0x85 and jo + 6 <= fn_e:
-            r32 = struct.unpack_from("<i", b, jo + 2)[0]
-            jlen, st, tgt, pbytes = 6, "unpatched", jo + 6 + r32, b"\\x90\\xe9" + b[jo+2:jo+6]
-        elif b0 == 0x90 and b1 == 0xe9 and jo + 6 <= fn_e:
-            r32 = struct.unpack_from("<i", b, jo + 2)[0]
-            jlen, st, tgt, pbytes = 6, "patched", jo + 6 + r32, bytes(b[jo:jo+6])
-        elif b0 == 0xe9 and jo + 6 <= fn_e and b[jo+5] == 0x90:
-            r32 = struct.unpack_from("<i", b, jo + 1)[0]
-            jlen, st, tgt, pbytes = 6, "patched", jo + 5 + r32, bytes(b[jo:jo+6])
-        elif b0 == 0x75:
-            r8 = struct.unpack_from("<b", b, jo + 1)[0]
-            jlen, st, tgt, pbytes = 2, "unpatched", jo + 2 + r8, bytes([0xeb, b[jo+1]])
-        elif b0 == 0xeb:
-            r8 = struct.unpack_from("<b", b, jo + 1)[0]
-            jlen, st, tgt, pbytes = 2, "patched", jo + 2 + r8, bytes(b[jo:jo+2])
-        else:
-            continue
-        fi = b.find(FREE_TIE, jo + jlen, min(fn_e, jo + jlen + 24))
-        if fi < 0:
-            continue
-        tail_end, ltop = None, None
-        for q in range(fi + 8, min(fn_e - 6, fi + 0x30)):
-            nq = -1
-            if b[q] == 0x80 and (b[q+1] & 0xf8) == 0x78 and b[q+2] == 0x08 and b[q+3] == 0x72:
-                nq = q + 4
-            elif b[q] == 0x80 and b[q+1] == 0x7c and b[q+3] == 0x08 and b[q+4] == 0x72:
-                nq = q + 5
-            if nq < 0 or nq + 2 > fn_e:
-                continue
-            tt, te = None, None
-            if b[nq] == 0x0f and b[nq+1] == 0x85 and nq + 6 <= fn_e:
-                tt = nq + 6 + struct.unpack_from("<i", b, nq + 2)[0]
-                te = nq + 6
-            elif b[nq] == 0x75:
-                tt = nq + 2 + struct.unpack_from("<b", b, nq + 1)[0]
-                te = nq + 2
-            if tt is not None and fn_s <= tt < p:
-                ltop, tail_end = tt, te
-                break
-        if tail_end is None:
-            continue
-        exits = []
-        for r in range(ltop, min(p, ltop + 0x48) - 2):
-            d = None
-            if b[r] == 0x0f and 0x80 <= b[r+1] <= 0x8f and r + 6 <= fn_e:
-                d = r + 6 + struct.unpack_from("<i", b, r + 2)[0]
-            elif 0x70 <= b[r] <= 0x7f:
-                d = r + 2 + struct.unpack_from("<b", b, r + 1)[0]
-            if d is not None and tail_end <= d < fn_e:
-                exits.append(d)
-        if not exits:
-            continue
-        imm_brk = None
-        if tail_end + 2 <= fn_e and b[tail_end] == 0xeb:
-            imm_brk = tail_end + 2 + struct.unpack_from("<b", b, tail_end + 1)[0]
-        elif tail_end + 5 <= fn_e and b[tail_end] == 0xe9:
-            imm_brk = tail_end + 5 + struct.unpack_from("<i", b, tail_end + 1)[0]
-        is_brk = imm_brk is not None and imm_brk in exits
-        is_ret = (not is_brk) and is_x64_early_ret_nil(b, imm_brk if imm_brk is not None else tail_end, fn_e)
-        is_alw = is_brk or is_ret
-        has_body = (not is_alw) and tgt == ltop and any(d > tail_end + 0x10 for d in exits)
-        seen.add(jo)
-        cands.append((jo, st, pbytes, has_body, is_alw))
-    inel = [c for c in cands if c[3]]
-    alw = [c for c in cands if c[4] and not c[3]]
-    if len(inel) == 0 and is_check_free_tier_fn(fn_name):
-        return analyze_x64_selected_gate(b, fn_s, fn_e, alw)
-    if len(inel) != 1 or any(c[1] != "unpatched" for c in alw):
-        return None
-    return inel[0][0], inel[0][1], inel[0][2]
-
-def analyze_region_a64(b, fn_s, fn_e, fn_name=""):
-    def dec_bne(w, o):
-        return o + sxt((w >> 5) & 0x7ffff, 19) * 4 if (w & 0xff00001f) == 0x54000001 else None
-    def dec_beq(w, o):
-        return o + sxt((w >> 5) & 0x7ffff, 19) * 4 if (w & 0xff00001f) == 0x54000000 else None
-    def dec_cbz(w, o):
-        return o + sxt((w >> 5) & 0x7ffff, 19) * 4 if (w & 0xff000000) == 0xb4000000 else None
-    def dec_cb(w, o):
-        return o + sxt((w >> 5) & 0x7ffff, 19) * 4 if (w & 0xff000010) == 0x54000000 else None
-    def dec_b(w, o):
-        return o + sxt(w & 0x03ffffff, 26) * 4 if (w & 0xfc000000) == 0x14000000 else None
-    def is_early_ret_nil(start_off, follow_branch=True):
-        if start_off < 0 or start_off + 4 > fn_e:
-            return False
-        pos = start_off
-        if follow_branch:
-            jt = dec_b(struct.unpack_from("<I", b, pos)[0], pos)
-            if jt is not None and 0 <= jt and jt + 4 <= fn_e:
-                pos = jt
-        lim = min(fn_e, pos + 0x20)
-        has_zero = False
-        for off in range(pos, lim - 3, 4):
-            w = struct.unpack_from("<I", b, off)[0]
-            if (w & 0x7c000000) == 0x14000000 or (w & 0xff000010) == 0x54000000 or (w & 0x7e000000) in (0x34000000, 0x36000000) or (w & 0xfffffc1f) in (0xd61f0000, 0xd63f0000):
-                return False
-            if w in (0xaa1f03e0, 0x2a1f03e0, 0xd2800000, 0x52800000):
-                has_zero = True
-            if w == 0xd65f03c0:
-                return has_zero
-        return False
-    cands = []
-    for p in range(fn_s, fn_e - 20, 4):
-        w0, w1 = struct.unpack_from("<II", b, p)
-        if (w0 & 0x7ffffc1f) != 0x7100241f:
-            continue
-        T = dec_bne(w1, p + 4)
-        st = "unpatched" if T is not None else None
-        if T is None:
-            T = dec_b(w1, p + 4)
-            if T is not None:
-                st = "patched"
-        if T is None or not (fn_s <= T < p):
-            continue
-        te, inter = None, 0
-        for q in range(p + 8, min(fn_e - 8, p + 0x48) + 1, 4):
-            wq0, wq1 = struct.unpack_from("<II", b, q)
-            if (wq0 & 0x7ffffc1f) == 0x7101c81f and dec_bne(wq1, q + 4) == T:
-                te = q + 8
-                break
-            if dec_bne(wq0, q) == T:
-                inter += 1
-        if te is None or inter < 1:
-            continue
-        exits = []
-        for r in range(T, min(p, T + 0x30), 4):
-            d = dec_cb(struct.unpack_from("<I", b, r)[0], r)
-            if d is not None and d >= te:
-                exits.append(d)
-        if not exits:
-            continue
-        is_brk = all(d == te for d in exits)
-        is_ret = (not is_brk) and is_early_ret_nil(te)
-        is_alw = is_brk or is_ret
-        has_body = (not is_alw) and any(d > te for d in exits)
-        cands.append((p + 4, st, T, has_body, is_alw))
-    inel = [c for c in cands if c[3]]
-    alw = [c for c in cands if c[4] and not c[3]]
-    if len(inel) == 0 and is_check_free_tier_fn(fn_name):
-        fwd_loops = []
-        for p in range(fn_s, fn_e - 20, 4):
-            w0, w1 = struct.unpack_from("<II", b, p)
-            if (w0 & 0x7ffffc1f) != 0x7100241f:
-                continue
-            F = dec_bne(w1, p + 4)
-            if F is None or not (p + 8 < F <= min(fn_e - 4, p + 0x60)):
-                continue
-            inter, lback, lafter = 0, None, None
-            for q in range(p + 8, min(fn_e - 8, F - 8) + 1, 4):
-                wq0, wq1 = struct.unpack_from("<II", b, q)
-                if (wq0 & 0x7ffffc1f) == 0x7101c81f:
-                    beqt = dec_beq(wq1, q + 4)
-                    bnef = dec_bne(wq1, q + 4)
-                    blim = min(fn_e - 4, F + 0x14)
-                    if beqt is not None and fn_s <= beqt < p:
-                        for r in range(F, blim + 1, 4):
-                            if dec_b(struct.unpack_from("<I", b, r)[0], r) == beqt:
-                                lback, lafter = beqt, r + 4
-                                break
-                        if lback is not None:
-                            break
-                    elif bnef == F:
-                        for r in range(F, blim + 1, 4):
-                            bt = dec_b(struct.unpack_from("<I", b, r)[0], r)
-                            if bt is not None and fn_s <= bt < p:
-                                lback, lafter = bt, r + 4
-                                break
-                        if lback is not None:
-                            break
-                if dec_bne(wq0, q) == F:
-                    inter += 1
-            if lback is None or inter < 1:
-                continue
-            exits = []
-            for r in range(lback, min(p, lback + 0x40), 4):
-                d = dec_cb(struct.unpack_from("<I", b, r)[0], r)
-                if d is not None and lafter <= d < fn_e:
-                    exits.append(d)
-            if exits:
-                fwd_loops.append(min(exits))
-        if len(fwd_loops) != 1 or any(c[1] != "unpatched" for c in alw):
-            return None
-        loop_end = fwd_loops[0]
-        gates = []
-        for g in range(loop_end, min(fn_e - 4, loop_end + 0x100) + 1, 4):
-            wg = struct.unpack_from("<I", b, g)[0]
-            E = dec_cbz(wg, g)
-            st = "unpatched" if E is not None else None
-            if E is None:
-                E = dec_b(wg, g)
-                if E is not None:
-                    st = "patched"
-            if E is None or not (g + 0x10 < E < fn_e):
-                continue
-            if not is_early_ret_nil(E, follow_branch=False):
-                continue
-            gates.append((g, st, E))
-        if len(gates) != 1:
-            return None
-        bo, st, E = gates[0]
-        off26 = (E - bo) // 4
-        if not (-(1 << 25) <= off26 < (1 << 25)):
-            return None
-        pbytes = struct.pack("<I", (0x14000000 | (off26 & 0x03ffffff)) & 0xffffffff)
-        return bo, st, pbytes
-    if len(inel) != 1 or any(c[1] != "unpatched" for c in alw):
-        return None
-    bo, st, T = inel[0][0], inel[0][1], inel[0][2]
-    off26 = (T - bo) // 4
-    pbytes = struct.pack("<I", (0x14000000 | (off26 & 0x03ffffff)) & 0xffffffff)
-    return bo, st, pbytes
+${core}
 
 def main():
     args = sys.argv[1:]
@@ -1295,29 +570,27 @@ def main():
     bin_path = pos[0]
     with open(bin_path, "rb") as f:
         data = bytearray(f.read())
-    arch, tsec, rsec, secs = parse_elf64(data)
-    targets = ["authclient.checkFreeTierEligibility", "authclient.ValidateAndOnboardAccount"]
-    funcs = find_go_funcs(data, arch, tsec, rsec, secs, targets)
-    if funcs is None:
-        raise RuntimeError("gopclntab not found")
-    present = [(t, funcs[t]) for t in targets if t in funcs]
+    container = parse_elf64_container(data)
+    arch = container["arch"]
+    funcs, _tva, _toff, _src, _nfunc = find_go_region_funcs(data, container, REGION_FUNCS)
+    present = [(t, funcs[t]) for t in REGION_FUNCS if t in funcs]
     if not present:
         raise RuntimeError("ValidateAndOnboardAccount / checkFreeTierEligibility not found")
-    hits = []
-    for t, fn_reg in present:
-        fn_s, fn_e = fn_reg[3], min(len(data), fn_reg[4])
+    evaluated = []
+    for t, fn in present:
+        fn_s, fn_e = max(container["text_off"], fn["fn_start"]), min(len(data), fn["fn_end"])
         if fn_e <= fn_s + 24:
-            continue
-        h = analyze_region_a64(data, fn_s, fn_e, t) if arch == "arm64" else analyze_region_x64(data, fn_s, fn_e, t)
-        if h:
-            hits.append((t, h))
-    if len(hits) != 1:
-        raise RuntimeError("region free-tier branch not found" if not hits else "ambiguous free-tier branch match")
-    _matched_fn, reg_hit = hits[0]
-    reg_off, reg_st, reg_bytes = reg_hit
+            reg = {"ok": False, "status": "function_too_small"}
+        else:
+            reg = analyze_region_a64(data, fn_s, fn_e, t) if arch == "arm64" else analyze_region_x64(data, fn_s, fn_e, t)
+        evaluated.append((t, fn, reg))
+    _sym, _fn, reg = select_region_candidate(evaluated)
+    if not reg.get("ok"):
+        raise RuntimeError(reg.get("error") or "region free-tier branch not found")
+    reg_off, reg_st, reg_bytes = reg["branch_offset"], reg["status"], reg["patched_bytes"]
     changed = False
     if not analyze_only and reg_st == "unpatched":
-        data[reg_off:reg_off+len(reg_bytes)] = reg_bytes
+        data[reg_off:reg_off + len(reg_bytes)] = reg_bytes
         changed = True
     if not analyze_only and changed:
         tmp_path = f"{bin_path}.hakimi_tmp.{os.getpid()}"
