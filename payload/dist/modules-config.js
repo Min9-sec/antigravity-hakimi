@@ -12,7 +12,7 @@ const DEFAULT_CONFIG = {
   schemaVersion: SCHEMA_VERSION,
   networkProxy: { enabled: false, url: '' },
   sleepBlocker: { keepDisplayAwake: false },
-  windowTabs: { mode: 'all', alwaysShowTabBar: true },
+  windowTabs: { mode: 'off', alwaysShowTabBar: true },
   modules: {
     meter: {
       enabled: true,

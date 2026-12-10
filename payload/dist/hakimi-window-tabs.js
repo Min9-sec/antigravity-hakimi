@@ -14,7 +14,7 @@ const path = require('path');
 const { loadModulesConfig, saveModulesConfig } = require('./modules-config');
 
 const WINDOW_TAB_MODES = ['off', 'ssh-only', 'all'];
-const DEFAULT_WINDOW_TABS_MODE = 'all';
+const DEFAULT_WINDOW_TABS_MODE = 'off';
 const DEFAULT_ALWAYS_SHOW_TAB_BAR = true;
 const TAB_GROUP_SSH = 'hakimi-ssh-tabs';
 const TAB_GROUP_ALL = 'hakimi-hub-tabs';

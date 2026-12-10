@@ -246,7 +246,7 @@
     off: el('btn-window-tabs-off'),
   };
   let windowTabsState = {
-    mode: 'all',
+    mode: 'off',
     alwaysShowTabBar: true,
     supported: false,
     patched: true,
@@ -264,7 +264,7 @@
     windowTabsCard.hidden = !visible;
     if (!visible) return;
 
-    const mode = ['all', 'ssh-only', 'off'].includes(windowTabsState.mode) ? windowTabsState.mode : 'all';
+    const mode = ['all', 'ssh-only', 'off'].includes(windowTabsState.mode) ? windowTabsState.mode : 'off';
     const pending = Boolean(windowTabsState.restartRequired);
     for (const [k, btn] of Object.entries(windowTabsModeBtns)) {
       if (!btn) continue;
@@ -339,7 +339,7 @@
       const res = await apiFn();
       if (!res?.ok || !res.data) throw new Error(res?.error || t('mod.readFail'));
       windowTabsState = {
-        mode: res.data.mode || 'all',
+        mode: res.data.mode || 'off',
         alwaysShowTabBar: res.data.alwaysShowTabBar !== false,
         supported: res.data.supported === true,
         patched: res.data.patched !== false,

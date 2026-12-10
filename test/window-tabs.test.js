@@ -162,7 +162,7 @@ test('formatSshTabTitle puts SSH host first and strips duplicate suffixes / gene
 test('modules-config persists and sanitizes windowTabs mode alongside other fields', () => {
   withTempStateDir(() => {
     const initial = loadModulesConfig();
-    assert.deepEqual(initial.windowTabs, { mode: 'all', alwaysShowTabBar: true });
+    assert.deepEqual(initial.windowTabs, { mode: 'off', alwaysShowTabBar: true });
 
     const saved = windowTabs.saveWindowTabsSettings({ mode: 'ssh-only' }, { platform: 'darwin' });
     assert.equal(saved.mode, 'ssh-only');
@@ -185,12 +185,13 @@ test('modules-config persists and sanitizes windowTabs mode alongside other fiel
     const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     raw.windowTabs = { mode: 'invalid-mode' };
     fs.writeFileSync(cfgPath, JSON.stringify(raw), 'utf8');
-    assert.deepEqual(loadModulesConfig().windowTabs, { mode: 'all', alwaysShowTabBar: true });
+    assert.deepEqual(loadModulesConfig().windowTabs, { mode: 'off', alwaysShowTabBar: true });
   });
 });
 
 test('alwaysShowTabBar toggles native tab bar on single window immediately and reconciles on tab close', () => {
   withTempStateDir(() => {
+    windowTabs.saveWindowTabsSettings({ mode: 'all' }, { platform: 'darwin' });
     const wins = [];
     const electron = makeFakeElectron(wins);
 
@@ -256,8 +257,30 @@ test('macOS nativeTheme.themeSource syncs with Antigravity dark/light theme on s
     const storagePath = path.join(tmp, 'app_storage.json');
     const electron = makeFakeElectron([], { themeSource: 'system', userDataDir: tmp });
 
-    // 1. Dark hubSurfaceBackgroundColor (#070708) forces nativeTheme.themeSource = 'dark' before window creation
+    // 0. Default off mode leaves windowOptions and nativeTheme untouched
     fs.writeFileSync(storagePath, JSON.stringify({ hubSurfaceBackgroundColor: '#070708' }), 'utf8');
+    const defaultOffOpts = {
+      title: 'Antigravity',
+      titleBarStyle: 'hidden',
+      backgroundColor: '#FAFAFA',
+      webPreferences: {},
+    };
+    assert.equal(
+      windowTabs.applyWindowTabOptions(defaultOffOpts, {
+        platform: 'darwin',
+        electron,
+        settingsPath,
+        storagePath,
+        options: {},
+      }),
+      false
+    );
+    assert.equal(defaultOffOpts.titleBarStyle, 'hidden');
+    assert.equal(defaultOffOpts.tabbingIdentifier, undefined);
+    assert.equal(electron.nativeTheme.themeSource, 'system');
+
+    // 1. After enabling tabs, dark hubSurfaceBackgroundColor (#070708) forces nativeTheme.themeSource = 'dark'
+    windowTabs.saveWindowTabsSettings({ mode: 'all' }, { platform: 'darwin', electron });
     const darkOpts = {
       title: 'Antigravity',
       titleBarStyle: 'hidden',
@@ -551,6 +574,7 @@ test('all mode merges SSH BrowserWindow into local BaseWindow, respects inactive
 
 test('single window restoring isFullScreen skips toggleTabBar during transition and restores tab bar after leaving fullscreen', () => {
   withTempStateDir(() => {
+    windowTabs.saveWindowTabsSettings({ mode: 'all' }, { platform: 'darwin' });
     const wins = [];
     const electron = makeFakeElectron(wins);
 
@@ -629,6 +653,7 @@ test('single window restoring isFullScreen skips toggleTabBar during transition 
 
 test('startup restore with isFullScreen defers SSH addTabbedWindow and buffered focus until enter-full-screen settles', async () => {
   await withTempStateDir(async () => {
+    windowTabs.saveWindowTabsSettings({ mode: 'all' }, { platform: 'darwin' });
     const wins = [];
     const electron = makeFakeElectron(wins);
 
@@ -773,6 +798,7 @@ test('startup restore with isFullScreen defers SSH addTabbedWindow and buffered 
 
 test('settled fullscreen anchor merges new tab cleanly without competing fullscreen or auto-tab double-add', () => {
   withTempStateDir(() => {
+    windowTabs.saveWindowTabsSettings({ mode: 'all' }, { platform: 'darwin' });
     const wins = [];
     const electron = makeFakeElectron(wins);
 
@@ -848,6 +874,7 @@ test('settled fullscreen anchor merges new tab cleanly without competing fullscr
 
 test('runtime setFullScreen and user-initiated fullscreen transitions guard concurrent tab merges', () => {
   withTempStateDir(() => {
+    windowTabs.saveWindowTabsSettings({ mode: 'all' }, { platform: 'darwin' });
     const wins = [];
     const electron = makeFakeElectron(wins);
 
@@ -924,6 +951,7 @@ test('runtime setFullScreen and user-initiated fullscreen transitions guard conc
 
 test('fallback timeout and closed transitioning anchor never leave deferred windows stuck hidden', async () => {
   await withTempStateDir(async () => {
+    windowTabs.saveWindowTabsSettings({ mode: 'all' }, { platform: 'darwin' });
     const wins = [];
     const electron = makeFakeElectron(wins);
 
@@ -1049,7 +1077,7 @@ test('meter-main handleWindowTabsSettings enforces local main-frame guard and bl
     };
     const resGet = await meterMain.handleWindowTabsSettings(localEvent);
     assert.equal(resGet.ok, true);
-    assert.equal(resGet.data.mode, 'all');
+    assert.equal(resGet.data.mode, 'off');
 
     const resSet = await meterMain.handleWindowTabsSettings(localEvent, { mode: 'ssh-only' });
     assert.equal(resSet.ok, true);
@@ -1323,7 +1351,7 @@ function mountRendererForWindowTabs({ isRemote = false, windowTabsImpl = null, r
     sleepBlockerSettings: async () => ({ ok: true, data: { keepDisplayAwake: false, mode: 'prevent-app-suspension', patched: true } }),
     windowTabsSettings: windowTabsImpl || (async () => ({
       ok: true,
-      data: { mode: 'all', alwaysShowTabBar: true, supported: true, patched: true, restartRequired: false },
+      data: { mode: 'off', alwaysShowTabBar: true, supported: true, patched: true, restartRequired: false },
     })),
     restartHost: restartHostImpl || (async () => ({ ok: true, supported: true })),
   };
@@ -1361,7 +1389,7 @@ function mountRendererForWindowTabs({ isRemote = false, windowTabsImpl = null, r
 }
 
 test('renderer window-tabs card renders macOS modes, saves selection, shows restart button when pending, and hides on SSH/non-macOS', async () => {
-  let state = { mode: 'all', alwaysShowTabBar: true, supported: true, patched: true, restartRequired: false };
+  let state = { mode: 'off', alwaysShowTabBar: true, supported: true, patched: true, restartRequired: false };
   let restartCalls = 0;
 
   const local = mountRendererForWindowTabs({
@@ -1375,7 +1403,7 @@ test('renderer window-tabs card renders macOS modes, saves selection, shows rest
           alwaysShowTabBar: nextAlways,
           supported: true,
           patched: true,
-          restartRequired: nextMode !== 'all',
+          restartRequired: nextMode === 'all',
         };
       }
       return { ok: true, data: { ...state } };
@@ -1398,11 +1426,19 @@ test('renderer window-tabs card renders macOS modes, saves selection, shows rest
 
     assert.equal(card.hidden, false);
     assert.equal(card.getAttribute('data-collapsed'), 'true');
-    assert.equal(btnAll.getAttribute('aria-pressed'), 'true');
-    assert.equal(badge.textContent, '全部合并');
+    assert.equal(btnOff.getAttribute('aria-pressed'), 'true');
+    assert.equal(badge.textContent, '独立窗口');
     assert.equal(btnRestart.hidden, true);
+    assert.equal(alwaysRow.hidden, true);
+
+    // Manually enabling ssh-only reveals alwaysShowTabBar toggle without requiring local restart
+    await btnSsh.click();
+    assert.equal(state.mode, 'ssh-only');
+    assert.equal(btnSsh.getAttribute('aria-pressed'), 'true');
+    assert.equal(badge.textContent, '仅合并 SSH');
     assert.equal(alwaysRow.hidden, false);
     assert.equal(alwaysToggle.getAttribute('aria-checked'), 'true');
+    assert.equal(btnRestart.hidden, true);
 
     // Toggle alwaysShowTabBar live without requiring restart
     await alwaysToggle.click();
@@ -1410,16 +1446,19 @@ test('renderer window-tabs card renders macOS modes, saves selection, shows rest
     assert.equal(alwaysToggle.getAttribute('aria-checked'), 'false');
     assert.equal(btnRestart.hidden, true);
 
-    await btnSsh.click();
-    assert.equal(state.mode, 'ssh-only');
-    assert.equal(btnSsh.getAttribute('aria-pressed'), 'true');
-    assert.equal(badge.textContent, '待重启生效');
-    assert.equal(btnRestart.hidden, false);
-
-    // Turning mode off hides the alwaysShowTabBar row
+    // Turning mode back off hides the alwaysShowTabBar row again
     await btnOff.click();
     assert.equal(state.mode, 'off');
     assert.equal(alwaysRow.hidden, true);
+    assert.equal(badge.textContent, '独立窗口');
+    assert.equal(btnRestart.hidden, true);
+
+    // Manually enabling local + SSH requires restart for already-open local window
+    await btnAll.click();
+    assert.equal(state.mode, 'all');
+    assert.equal(btnAll.getAttribute('aria-pressed'), 'true');
+    assert.equal(badge.textContent, '待重启生效');
+    assert.equal(btnRestart.hidden, false);
 
     await local.meter.setPanelLanguage('en', { persist: false });
     assert.equal(badge.textContent, 'Restart required');
@@ -1442,7 +1481,7 @@ test('renderer window-tabs card renders macOS modes, saves selection, shows rest
   // Hidden on non-macOS (supported: false)
   const nonMac = mountRendererForWindowTabs({
     isRemote: false,
-    windowTabsImpl: async () => ({ ok: true, data: { mode: 'all', supported: false, patched: true, restartRequired: false } }),
+    windowTabsImpl: async () => ({ ok: true, data: { mode: 'off', supported: false, patched: true, restartRequired: false } }),
   });
   try {
     await nonMac.meter.refreshWindowTabsForTest();

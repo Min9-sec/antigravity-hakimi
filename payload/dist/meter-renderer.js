@@ -3232,7 +3232,7 @@
     'windowTabs.badgePending': { 'zh-CN': '待重启生效', 'zh-TW': '待重啟生效', en: 'Restart required' },
     'windowTabs.statusSshOnly': { 'zh-CN': '本地窗口保持无边框外观；新打开的多台 SSH 窗口会自动合并进同一个 SSH 标签页窗口。', 'zh-TW': '本機視窗維持無邊框外觀；新開啟的多台 SSH 視窗會自動合併至同一個 SSH 分頁視窗。', en: 'Local window stays borderless; newly opened SSH hosts auto-merge into one shared SSH tabbed window.' },
     'windowTabs.statusAll': { 'zh-CN': '本地窗口与所有 SSH 窗口统一合并为单个原生标签页窗口（通过原生标题栏承载标签条）。', 'zh-TW': '本機視窗與所有 SSH 視窗統一合併為單一原生分頁視窗（透過原生標題列承載分頁列）。', en: 'Local and all SSH windows merge into a single native tabbed window.' },
-    'windowTabs.statusOff': { 'zh-CN': '已关闭原生标签页合并，每台 SSH 主机恢复为独立窗口。', 'zh-TW': '已關閉原生分頁合併，每台 SSH 主機恢復為獨立視窗。', en: 'Native window tabbing is off; each SSH host opens in its own window.' },
+    'windowTabs.statusOff': { 'zh-CN': '已关闭原生窗口标签页，本地与 SSH 窗口各自独立显示；需要时可在此手动开启。', 'zh-TW': '已關閉原生視窗分頁，本機與 SSH 視窗各自獨立顯示；需要時可在此手動開啟。', en: 'Native window tabbing is off; local and SSH windows open independently. Enable above whenever needed.' },
     'windowTabs.statusRestartRequired': { 'zh-CN': '已保存；当前已打开窗口的标题栏样式需重启客户端后完全生效。', 'zh-TW': '已儲存；目前開啟中視窗的標題列樣式需重啟用戶端後完全生效。', en: 'Saved. Restart the app so already-open windows switch title bar style.' },
     'windowTabs.statusUnpatched': { 'zh-CN': '主程序窗口标签页钩子尚未注入，请重新构建 哈基米.app 后生效。', 'zh-TW': '主程式視窗分頁鉤子尚未注入，請重新建置 哈基米.app 後生效。', en: 'Main-process window-tabs hook is not installed; rebuild 哈基米.app to activate.' },
     'windowTabs.alwaysShowTabBar': { 'zh-CN': '单窗口常驻显示标签栏', 'zh-TW': '單視窗常駐顯示分頁列', en: 'Always show tab bar in single window' },
@@ -17099,7 +17099,7 @@
     off: el('btn-window-tabs-off'),
   };
   let windowTabsState = {
-    mode: 'all',
+    mode: 'off',
     alwaysShowTabBar: true,
     supported: false,
     patched: true,
@@ -17117,7 +17117,7 @@
     windowTabsCard.hidden = !visible;
     if (!visible) return;
 
-    const mode = ['all', 'ssh-only', 'off'].includes(windowTabsState.mode) ? windowTabsState.mode : 'all';
+    const mode = ['all', 'ssh-only', 'off'].includes(windowTabsState.mode) ? windowTabsState.mode : 'off';
     const pending = Boolean(windowTabsState.restartRequired);
     for (const [k, btn] of Object.entries(windowTabsModeBtns)) {
       if (!btn) continue;
@@ -17192,7 +17192,7 @@
       const res = await apiFn();
       if (!res?.ok || !res.data) throw new Error(res?.error || t('mod.readFail'));
       windowTabsState = {
-        mode: res.data.mode || 'all',
+        mode: res.data.mode || 'off',
         alwaysShowTabBar: res.data.alwaysShowTabBar !== false,
         supported: res.data.supported === true,
         patched: res.data.patched !== false,
