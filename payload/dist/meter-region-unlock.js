@@ -286,8 +286,9 @@ if (require.main === module) {
         console.log(
           `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount})`
         );
+        const origOp = (((res.currentWord >>> 0) & 0xff000000) >>> 0) === 0xb4000000 ? 'cbz' : 'b.ne';
         console.log(
-          `  patched: file 0x${res.branchOffset.toString(16)}  ${formatHex32(res.currentWord)}(b.ne) -> ${formatHex32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
+          `  patched: file 0x${res.branchOffset.toString(16)}  ${formatHex32(res.currentWord)}(${origOp}) -> ${formatHex32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
         );
       }
     } else {

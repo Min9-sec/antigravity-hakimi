@@ -364,3 +364,148 @@ test('ARM64 region unlock supports extracted authclient.checkFreeTierEligibility
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+function encodeArm64Cbz(reg, fromOff, toOff) {
+  const imm19 = (toOff - fromOff) / 4;
+  return (0xb4000000 | ((imm19 & 0x7ffff) << 5) | (reg & 0x1f)) >>> 0;
+}
+
+function encodeArm64B(fromOff, toOff) {
+  const imm26 = (toOff - fromOff) / 4;
+  return (0x14000000 | (imm26 & 0x03ffffff)) >>> 0;
+}
+
+function buildSyntheticArm64SelectedGateFixture({
+  duplicateGate = false,
+  corruptAllowed = false,
+  fnName = 'google3/third_party/jetski/language_server/auth_client/authclient.checkFreeTierEligibility',
+} = {}) {
+  const buf = Buffer.alloc(0x5000, 0);
+  const textOff = 0x1000;
+  initSyntheticMachOHeader(buf, 0x100000000n, 0x2000n, textOff);
+
+  writeSyntheticGopclntab(
+    buf,
+    0x3000,
+    0x100000000n,
+    [
+      { entryoff: 0x000, name: 'internal/abi.(*RegArgs).Dump' },
+      { entryoff: 0x100, name: fnName },
+      { entryoff: 0x800, name: 'google3/third_party/jetski/language_server/auth_client/authclient.afterFn' },
+    ],
+    0x900
+  );
+
+  const fnStart = textOff + 0x100;
+  buf.writeUInt32LE(0xd28e4cc6, fnStart + 0x04); // movz x6, #0x7266 ("fr")
+
+  // Loop 1 (allowedTiers): exits past early `return nil` epilogue
+  const T1 = fnStart + 0x20;
+  const p1 = T1 + 0x0c;
+  const tailEnd1 = p1 + 0x14;
+  buf.writeUInt32LE(encodeArm64BCond(0x0d, T1, tailEnd1 + 0x10), T1); // b.le loop2
+  buf.writeUInt32LE(0xf100251f, p1); // cmp x8, #9
+  buf.writeUInt32LE(
+    corruptAllowed ? encodeArm64B(p1 + 4, T1) : encodeArm64BCond(0x01, p1 + 4, T1),
+    p1 + 4
+  );
+  buf.writeUInt32LE(encodeArm64BCond(0x01, p1 + 8, T1), p1 + 8);
+  buf.writeUInt32LE(0x7101c8ff, p1 + 0x0c); // cmp w7, #'r'
+  buf.writeUInt32LE(encodeArm64BCond(0x01, p1 + 0x10, T1), p1 + 0x10);
+  buf.writeUInt32LE(0xaa1f03e0, tailEnd1); // mov x0, xzr
+  buf.writeUInt32LE(0xa97ffbfd, tailEnd1 + 4); // ldp x29, x30, [sp, #-8]
+  buf.writeUInt32LE(0x910443ff, tailEnd1 + 8); // add sp, sp, #0x110
+  buf.writeUInt32LE(0xd65f03c0, tailEnd1 + 12); // ret
+
+  // Loop 2 (1.5.28+ ineligibleTiers): forward-skip "free-tier" check + back-edge
+  const T2 = fnStart + 0xa0;
+  const p2 = fnStart + 0x100;
+  const F2 = p2 + 0x20;
+  const loopEnd = F2 + 8;
+  buf.writeUInt32LE(encodeArm64BCond(0x0a, T2 + 0x10, loopEnd), T2 + 0x10); // b.ge loopEnd
+  buf.writeUInt32LE(0xf100249f, p2); // cmp x4, #9
+  buf.writeUInt32LE(encodeArm64BCond(0x01, p2 + 4, F2), p2 + 4); // b.ne F2 (forward)
+  buf.writeUInt32LE(0xd28e4cc5, p2 + 8); // movz x5, #0x7266
+  buf.writeUInt32LE(encodeArm64BCond(0x01, p2 + 0x0c, F2), p2 + 0x0c); // inter b.ne F2
+  buf.writeUInt32LE(0x7101c87f, p2 + 0x14); // cmp w3, #'r'
+  buf.writeUInt32LE(encodeArm64BCond(0x00, p2 + 0x18, T2), p2 + 0x18); // b.eq T2
+  buf.writeUInt32LE(0xaa0203eb, F2); // mov x11, x2
+  buf.writeUInt32LE(encodeArm64B(F2 + 4, T2), F2 + 4); // b T2
+
+  // Post-loop fallback + decoy cbz -> gate + actual selected == nil gate -> retNil
+  const gateOff = loopEnd + 0x40;
+  const retNilOff = gateOff + 0x80;
+  buf.writeUInt32LE(encodeArm64Cbz(2, loopEnd + 0x20, gateOff), loopEnd + 0x20); // decoy cbz x2, gateOff
+  if (duplicateGate) {
+    buf.writeUInt32LE(encodeArm64Cbz(3, loopEnd + 0x30, retNilOff), loopEnd + 0x30);
+  }
+  buf.writeUInt32LE(encodeArm64Cbz(4, gateOff, retNilOff), gateOff); // cbz x4, retNilOff
+  buf.writeUInt32LE(0xaa1f03e0, retNilOff); // mov x0, xzr
+  buf.writeUInt32LE(0xa97ffbfd, retNilOff + 4); // ldp x29, x30, [sp, #-8]
+  buf.writeUInt32LE(0x910443ff, retNilOff + 8); // add sp, sp, #0x110
+  buf.writeUInt32LE(0xd65f03c0, retNilOff + 12); // ret
+
+  return { buf, p1, gateOff, retNilOff };
+}
+
+test('ARM64 region unlock supports 1.5.28+ checkFreeTierEligibility selected-tier gate with post-patch decoy immunity and fail-closed guards', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-arm64-gate-'));
+  try {
+    const fx = buildSyntheticArm64SelectedGateFixture();
+    const loop1Before = fx.buf.readUInt32LE(fx.p1 + 4);
+    const binPath = path.join(tmp, 'agy');
+    fs.writeFileSync(binPath, fx.buf, { mode: 0o755 });
+
+    const pre = regionUnlock.analyzeRegionUnlock(binPath);
+    assert.equal(pre.ok, true, pre.error);
+    assert.equal(pre.status, 'unpatched');
+    assert.equal(pre.allowedTiersCount, 1);
+    assert.equal(pre.branchOffset, fx.gateOff);
+    assert.equal(pre.targetOffset, fx.retNilOff);
+
+    const cliRes = cliUnlock.applyAgyCliUnlock({
+      binaryPath: binPath,
+      homeDir: path.join(tmp, 'home'),
+      stateDir: path.join(tmp, 'state'),
+      backupDir: path.join(tmp, 'backups'),
+      skipCodesign: true,
+    });
+    assert.equal(cliRes.ok, true, cliRes.error);
+    assert.equal(cliRes.changed, true);
+    assert.deepEqual(cliRes.patchedHooks, ['checkFreeTierEligibility']);
+    assert.equal(cliRes.analysis.status, 'patched');
+    assert.equal(cliRes.analysis.regionUnlock.branchOffset, fx.gateOff);
+
+    // Idempotent re-run must not trip on decoy `cbz x2, gateOff` pointing to newly written `b retNil`
+    const second = cliUnlock.applyAgyCliUnlock({
+      binaryPath: binPath,
+      homeDir: path.join(tmp, 'home'),
+      stateDir: path.join(tmp, 'state'),
+      backupDir: path.join(tmp, 'backups'),
+      skipCodesign: true,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.changed, false);
+    assert.equal(second.alreadyPatched, true);
+
+    const disk = fs.readFileSync(binPath);
+    assert.equal(disk.readUInt32LE(fx.p1 + 4), loop1Before);
+    assert.equal((disk.readUInt32LE(fx.gateOff) & 0xfc000000) >>> 0, 0x14000000);
+
+    // Fail-closed on duplicate selected-tier gates
+    const dup = buildSyntheticArm64SelectedGateFixture({ duplicateGate: true });
+    assert.equal(regionUnlock.analyzeRegionUnlock(dup.buf).code, 'AMBIGUOUS_MATCH');
+
+    // Fail-closed on corrupted allowedTiers loop
+    const corrupt = buildSyntheticArm64SelectedGateFixture({ corruptAllowed: true });
+    assert.equal(regionUnlock.analyzeRegionUnlock(corrupt.buf).code, 'ALLOWED_TIERS_MODIFIED');
+
+    // Never apply selected-tier return-nil gate inside ValidateAndOnboardAccount
+    const wrongFn = buildSyntheticArm64SelectedGateFixture({
+      fnName: 'google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount',
+    });
+    assert.equal(regionUnlock.analyzeRegionUnlock(wrongFn.buf).code, 'PATTERN_NOT_FOUND');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

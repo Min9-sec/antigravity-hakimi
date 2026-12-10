@@ -231,24 +231,245 @@ def build_functions(data, container):
 # ---------------------------------------------------------------------------
 
 
+def is_check_free_tier_fn(fn_name):
+    s = str(fn_name or "")
+    return (
+        s == "authclient.checkFreeTierEligibility"
+        or s.endswith("/authclient.checkFreeTierEligibility")
+        or s.endswith(".checkFreeTierEligibility")
+    )
+
+
+def skip_x64_align_nops(b, off, lim, allow_single_90=False):
+    pos = off
+    while pos < lim:
+        p = pos
+        has66 = False
+        while p < lim and b[p] == 0x66:
+            has66 = True
+            p += 1
+        if p < lim and b[p] == 0x90 and (has66 or allow_single_90):
+            pos = p + 1
+            continue
+        if p + 2 < lim and b[p] == 0x0F and b[p + 1] == 0x1F:
+            modrm = b[p + 2]
+            mod, rm = (modrm >> 6) & 3, modrm & 7
+            ln = 3 + (1 if mod != 3 and rm == 4 else 0) + (1 if mod == 1 else (4 if mod == 2 else 0))
+            if p + ln <= lim:
+                pos = p + ln
+                continue
+        break
+    return pos
+
+
+def decode_x64_je_or_jmp(b, off, fn_e):
+    if off + 2 > fn_e:
+        return None
+    b0, b1 = b[off], b[off + 1]
+    if b0 == 0x0F and b1 == 0x84 and off + 6 <= fn_e:
+        r32 = struct.unpack_from("<i", b, off + 2)[0]
+        return 6, "unpatched", off + 6 + r32, b"\x90\xe9" + bytes(b[off + 2:off + 6])
+    if b0 == 0x90 and b1 == 0xE9 and off + 6 <= fn_e:
+        r32 = struct.unpack_from("<i", b, off + 2)[0]
+        return 6, "patched", off + 6 + r32, bytes(b[off:off + 6])
+    if b0 == 0xE9 and off + 6 <= fn_e and b[off + 5] == 0x90:
+        r32 = struct.unpack_from("<i", b, off + 1)[0]
+        return 6, "patched", off + 5 + r32, bytes(b[off:off + 6])
+    if b0 == 0x74:
+        r8 = struct.unpack_from("<b", b, off + 1)[0]
+        return 2, "unpatched", off + 2 + r8, bytes([0xEB, b[off + 1]])
+    if b0 == 0xEB:
+        r8 = struct.unpack_from("<b", b, off + 1)[0]
+        return 2, "patched", off + 2 + r8, bytes(b[off:off + 2])
+    return None
+
+
 def is_x64_early_return_nil(b, pos, fn_e):
     if pos is None or pos < 0 or pos >= fn_e:
         return False
-    lim = min(fn_e, pos + 0x18)
+    lim = min(fn_e, pos + 0x20)
+    i = pos
     has_zero_eax = False
-    for i in range(pos, lim):
-        if b[i] == 0xE8:
-            return False
-        if (i + 1 < lim and b[i] in (0x31, 0x33) and b[i + 1] == 0xC0) or (
-            i + 4 < lim and b[i] == 0xB8 and b[i + 1] == 0 and b[i + 2] == 0 and b[i + 3] == 0 and b[i + 4] == 0
-        ):
-            has_zero_eax = True
-        if b[i] == 0xC3:
+    while i < lim:
+        b0 = b[i]
+        if b0 == 0xC3:
             return has_zero_eax
+        if b0 in (0xC9, 0x5D, 0x90):
+            i += 1
+            continue
+        if b0 == 0x66 and i + 1 < lim and b[i + 1] == 0x90:
+            i += 2
+            continue
+        if b0 in (0x31, 0x33) and i + 1 < lim and b[i + 1] == 0xC0:
+            has_zero_eax = True
+            i += 2
+            continue
+        if b0 == 0xB8 and i + 5 <= lim and b[i + 1] == 0 and b[i + 2] == 0 and b[i + 3] == 0 and b[i + 4] == 0:
+            has_zero_eax = True
+            i += 5
+            continue
+        if b0 == 0x48 and i + 4 <= lim and b[i + 1] == 0x83 and b[i + 2] == 0xC4:
+            i += 4
+            continue
+        if b0 == 0x48 and i + 7 <= lim and b[i + 1] == 0x81 and b[i + 2] == 0xC4:
+            i += 7
+            continue
+        if b0 == 0x48 and i + 5 <= lim and b[i + 1] == 0x8B and b[i + 2] == 0x6C and b[i + 3] == 0x24:
+            i += 5
+            continue
+        if b0 == 0x48 and i + 8 <= lim and b[i + 1] == 0x8B and b[i + 2] == 0xAC and b[i + 3] == 0x24:
+            i += 8
+            continue
+        return False
     return False
 
 
-def analyze_region_x64(b, fn_s, fn_e):
+def analyze_x64_selected_gate(b, fn_s, fn_e, allowed):
+    fwd_loops = []
+    seen_p = set()
+    for p in range(fn_s, fn_e - 24):
+        if b[p] in (0x48, 0x49) and b[p + 1] == 0x83 and (b[p + 2] & 0xF8) == 0xF8 and b[p + 3] == 0x09:
+            clen = 4
+        elif b[p] == 0x83 and (b[p + 1] & 0xF8) == 0xF8 and b[p + 2] == 0x09 and not (p > fn_s and b[p - 1] in (0x48, 0x49)):
+            clen = 3
+        else:
+            continue
+        if p in seen_p:
+            continue
+        jo = p + clen
+        if jo + 2 > fn_e:
+            continue
+        if b[jo] == 0x0F and b[jo + 1] == 0x85 and jo + 6 <= fn_e:
+            jlen, F = 6, jo + 6 + struct.unpack_from("<i", b, jo + 2)[0]
+        elif b[jo] == 0x75:
+            jlen, F = 2, jo + 2 + struct.unpack_from("<b", b, jo + 1)[0]
+        else:
+            continue
+        if not (jo + jlen < F <= min(fn_e - 2, p + 0x60)):
+            continue
+        free_idx = b.find(FREE_TIE, jo + jlen, min(fn_e, jo + jlen + 24))
+        if free_idx < 0:
+            continue
+        lback, lafter = None, None
+        for q in range(free_idx + 8, min(fn_e - 6, F)):
+            next_q = -1
+            if b[q] == 0x80 and (b[q + 1] & 0xF8) == 0x78 and b[q + 2] == 0x08 and b[q + 3] == 0x72:
+                next_q = q + 4
+            elif b[q] == 0x80 and b[q + 1] == 0x7C and b[q + 3] == 0x08 and b[q + 4] == 0x72:
+                next_q = q + 5
+            if next_q < 0 or next_q + 2 > fn_e:
+                continue
+            next_q = skip_x64_align_nops(b, next_q, min(fn_e, F), True)
+            if next_q + 2 > fn_e:
+                continue
+            je_t, jne_f = None, None
+            if b[next_q] == 0x0F and b[next_q + 1] == 0x84 and next_q + 6 <= fn_e:
+                je_t = next_q + 6 + struct.unpack_from("<i", b, next_q + 2)[0]
+            elif b[next_q] == 0x74:
+                je_t = next_q + 2 + struct.unpack_from("<b", b, next_q + 1)[0]
+            elif b[next_q] == 0x0F and b[next_q + 1] == 0x85 and next_q + 6 <= fn_e:
+                jne_f = next_q + 6 + struct.unpack_from("<i", b, next_q + 2)[0]
+            elif b[next_q] == 0x75:
+                jne_f = next_q + 2 + struct.unpack_from("<b", b, next_q + 1)[0]
+            bend_lim = min(fn_e - 2, F + 0x18)
+            if je_t is not None and fn_s <= je_t < p:
+                for r in range(F, bend_lim + 1):
+                    if b[r] == 0xE9 and r + 5 <= fn_e and r + 5 + struct.unpack_from("<i", b, r + 1)[0] == je_t:
+                        lback, lafter = je_t, r + 5
+                        break
+                    if b[r] == 0xEB and r + 2 <= fn_e and r + 2 + struct.unpack_from("<b", b, r + 1)[0] == je_t:
+                        lback, lafter = je_t, r + 2
+                        break
+                if lback is not None:
+                    break
+            elif jne_f == F:
+                for r in range(F, bend_lim + 1):
+                    bt, ba = None, None
+                    if b[r] == 0xE9 and r + 5 <= fn_e:
+                        bt, ba = r + 5 + struct.unpack_from("<i", b, r + 1)[0], r + 5
+                    elif b[r] == 0xEB and r + 2 <= fn_e:
+                        bt, ba = r + 2 + struct.unpack_from("<b", b, r + 1)[0], r + 2
+                    if bt is not None and fn_s <= bt < p:
+                        lback, lafter = bt, ba
+                        break
+                if lback is not None:
+                    break
+        if lback is None:
+            continue
+        exits = []
+        for r in range(lback, min(p, lback + 0x48) - 2):
+            dest = None
+            if b[r] == 0x0F and 0x80 <= b[r + 1] <= 0x8F and r + 6 <= fn_e:
+                dest = r + 6 + struct.unpack_from("<i", b, r + 2)[0]
+            elif 0x70 <= b[r] <= 0x7F:
+                dest = r + 2 + struct.unpack_from("<b", b, r + 1)[0]
+            if dest is not None and lafter <= dest < fn_e:
+                exits.append(dest)
+        if not exits:
+            continue
+        seen_p.add(p)
+        fwd_loops.append(min(exits))
+
+    if not fwd_loops:
+        return None
+    if len(fwd_loops) > 1:
+        return {
+            "ok": False,
+            "status": "ambiguous",
+            "allowed_tiers": len(allowed),
+            "error": f"命中 {len(fwd_loops)} 处 x86-64 前向 free-tier 候选循环",
+        }
+
+    loop_end = fwd_loops[0]
+    gates, seen_g = [], set()
+    for q in range(loop_end, min(fn_e - 5, loop_end + 0x120)):
+        if b[q] not in (0x48, 0x4D) or b[q + 1] != 0x85:
+            continue
+        modrm = b[q + 2]
+        if (modrm & 0xC0) != 0xC0 or ((modrm >> 3) & 7) != (modrm & 7):
+            continue
+        jo = q + 3
+        br = decode_x64_je_or_jmp(b, jo, fn_e)
+        if br is None:
+            jo = skip_x64_align_nops(b, jo, min(fn_e, jo + 16), False)
+            br = decode_x64_je_or_jmp(b, jo, fn_e)
+        if br is None or jo in seen_g:
+            continue
+        jlen, st, tgt, pbytes = br
+        if tgt <= jo + jlen + 0x10 or tgt >= fn_e:
+            continue
+        if not is_x64_early_return_nil(b, tgt, fn_e):
+            continue
+        seen_g.add(jo)
+        gates.append((q, jo, st, tgt, pbytes))
+
+    if not gates:
+        return None
+    if len(gates) > 1:
+        return {
+            "ok": False,
+            "status": "ambiguous",
+            "allowed_tiers": len(allowed),
+            "error": f"命中 {len(gates)} 处 x86-64 selected-tier 门控候选分支",
+        }
+    if any(c["state"] != "unpatched" for c in allowed):
+        return {"ok": False, "status": "corrupted_allowed_tiers", "error": "检测到 allowedTiers 循环被意外修改"}
+
+    cmp_off, off, st, tgt, pbytes = gates[0]
+    return {
+        "ok": True,
+        "status": st,
+        "arch": "x86-64",
+        "cmp_offset": cmp_off,
+        "branch_offset": off,
+        "target_offset": tgt,
+        "current_bytes": bytes(b[off:off + len(pbytes)]),
+        "patched_bytes": pbytes,
+        "allowed_tiers": len(allowed),
+    }
+
+
+def analyze_region_x64(b, fn_s, fn_e, fn_name=""):
     cands = []
     seen = set()
     for p in range(fn_s, fn_e - 24):
@@ -349,6 +570,10 @@ def analyze_region_x64(b, fn_s, fn_e):
 
     ineligible = [c for c in cands if c["has_match_body"]]
     allowed = [c for c in cands if c["is_allowed_exit"] and not c["has_match_body"]]
+    if len(ineligible) == 0 and is_check_free_tier_fn(fn_name):
+        gate_res = analyze_x64_selected_gate(b, fn_s, fn_e, allowed)
+        if gate_res is not None:
+            return gate_res
     if len(ineligible) != 1:
         return {
             "ok": False,
@@ -374,9 +599,15 @@ def analyze_region_x64(b, fn_s, fn_e):
     }
 
 
-def analyze_region_a64(b, fn_s, fn_e):
+def analyze_region_a64(b, fn_s, fn_e, fn_name=""):
     def dec_bne(w, o):
         return o + sxt((w >> 5) & 0x7FFFF, 19) * 4 if (w & 0xFF00001F) == 0x54000001 else None
+
+    def dec_beq(w, o):
+        return o + sxt((w >> 5) & 0x7FFFF, 19) * 4 if (w & 0xFF00001F) == 0x54000000 else None
+
+    def dec_cbz(w, o):
+        return o + sxt((w >> 5) & 0x7FFFF, 19) * 4 if (w & 0xFF000000) == 0xB4000000 else None
 
     def dec_cb(w, o):
         return o + sxt((w >> 5) & 0x7FFFF, 19) * 4 if (w & 0xFF000010) == 0x54000000 else None
@@ -384,18 +615,24 @@ def analyze_region_a64(b, fn_s, fn_e):
     def dec_b(w, o):
         return o + sxt(w & 0x03FFFFFF, 26) * 4 if (w & 0xFC000000) == 0x14000000 else None
 
-    def is_early_return_nil(start_off):
+    def is_early_return_nil(start_off, follow_branch=True):
         if start_off < 0 or start_off + 4 > fn_e:
             return False
         pos = start_off
-        jt = dec_b(struct.unpack_from("<I", b, pos)[0], pos)
-        if jt is not None and 0 <= jt and jt + 4 <= fn_e:
-            pos = jt
+        if follow_branch:
+            jt = dec_b(struct.unpack_from("<I", b, pos)[0], pos)
+            if jt is not None and 0 <= jt and jt + 4 <= fn_e:
+                pos = jt
         lim = min(fn_e, pos + 0x20)
         has_zero_x0 = False
         for off in range(pos, lim - 3, 4):
             w = struct.unpack_from("<I", b, off)[0]
-            if (w & 0xFC000000) == 0x94000000 or (w & 0xFFFFFC1F) == 0xD63F0000:
+            if (
+                (w & 0x7C000000) == 0x14000000
+                or (w & 0xFF000010) == 0x54000000
+                or (w & 0x7E000000) in (0x34000000, 0x36000000)
+                or (w & 0xFFFFFC1F) in (0xD61F0000, 0xD63F0000)
+            ):
                 return False
             if w in (0xAA1F03E0, 0x2A1F03E0, 0xD2800000, 0x52800000):
                 has_zero_x0 = True
@@ -452,6 +689,97 @@ def analyze_region_a64(b, fn_s, fn_e):
 
     ineligible = [c for c in cands if c["has_match_body"]]
     allowed = [c for c in cands if c["is_allowed_exit"] and not c["has_match_body"]]
+    if len(ineligible) == 0 and is_check_free_tier_fn(fn_name):
+        fwd_loops = []
+        for p in range(fn_s, fn_e - 20, 4):
+            w0, w1 = struct.unpack_from("<II", b, p)
+            if (w0 & 0x7FFFFC1F) != 0x7100241F:
+                continue
+            F = dec_bne(w1, p + 4)
+            if F is None or not (p + 8 < F <= min(fn_e - 4, p + 0x60)):
+                continue
+            inter, lback, lafter = 0, None, None
+            for q in range(p + 8, min(fn_e - 8, F - 8) + 1, 4):
+                wq0, wq1 = struct.unpack_from("<II", b, q)
+                if (wq0 & 0x7FFFFC1F) == 0x7101C81F:
+                    beqt = dec_beq(wq1, q + 4)
+                    bnef = dec_bne(wq1, q + 4)
+                    blim = min(fn_e - 4, F + 0x14)
+                    if beqt is not None and fn_s <= beqt < p:
+                        for r in range(F, blim + 1, 4):
+                            if dec_b(struct.unpack_from("<I", b, r)[0], r) == beqt:
+                                lback, lafter = beqt, r + 4
+                                break
+                        if lback is not None:
+                            break
+                    elif bnef == F:
+                        for r in range(F, blim + 1, 4):
+                            bt = dec_b(struct.unpack_from("<I", b, r)[0], r)
+                            if bt is not None and fn_s <= bt < p:
+                                lback, lafter = bt, r + 4
+                                break
+                        if lback is not None:
+                            break
+                if dec_bne(wq0, q) == F:
+                    inter += 1
+            if lback is None or inter < 1:
+                continue
+            exits = []
+            for r in range(lback, min(p, lback + 0x40), 4):
+                dest = dec_cb(struct.unpack_from("<I", b, r)[0], r)
+                if dest is not None and lafter <= dest < fn_e:
+                    exits.append(dest)
+            if exits:
+                fwd_loops.append(min(exits))
+        if len(fwd_loops) > 1:
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "allowed_tiers": len(allowed),
+                "error": f"命中 {len(fwd_loops)} 处 arm64 前向 free-tier 候选循环",
+            }
+        if len(fwd_loops) == 1:
+            loop_end = fwd_loops[0]
+            gates = []
+            for g in range(loop_end, min(fn_e - 4, loop_end + 0x100) + 1, 4):
+                wg = struct.unpack_from("<I", b, g)[0]
+                E = dec_cbz(wg, g)
+                st = "unpatched" if E is not None else None
+                if E is None:
+                    E = dec_b(wg, g)
+                    if E is not None:
+                        st = "patched"
+                if E is None or not (g + 0x10 < E < fn_e):
+                    continue
+                if not is_early_return_nil(E, follow_branch=False):
+                    continue
+                gates.append((g, st, E))
+            if len(gates) > 1:
+                return {
+                    "ok": False,
+                    "status": "ambiguous",
+                    "allowed_tiers": len(allowed),
+                    "error": f"命中 {len(gates)} 处 arm64 selected-tier 门控候选分支",
+                }
+            if len(gates) == 1:
+                if any(c["state"] != "unpatched" for c in allowed):
+                    return {"ok": False, "status": "corrupted_allowed_tiers", "error": "检测到 allowedTiers 循环被意外修改"}
+                off, st, E = gates[0]
+                off26 = (E - off) // 4
+                if not (-(1 << 25) <= off26 < (1 << 25)):
+                    return {"ok": False, "status": "out_of_range", "error": "地区解锁跳转分支距离超出 ARM64 b 指令范围"}
+                pbytes = struct.pack("<I", (0x14000000 | (off26 & 0x03FFFFFF)) & 0xFFFFFFFF)
+                return {
+                    "ok": True,
+                    "status": st,
+                    "arch": "arm64",
+                    "cmp_offset": off,
+                    "branch_offset": off,
+                    "target_offset": E,
+                    "current_bytes": bytes(b[off:off + 4]),
+                    "patched_bytes": pbytes,
+                    "allowed_tiers": len(allowed),
+                }
     if len(ineligible) != 1:
         return {
             "ok": False,
@@ -522,9 +850,9 @@ def analyze(data):
             }
         else:
             region = (
-                analyze_region_a64(data, fn_s, fn_e)
+                analyze_region_a64(data, fn_s, fn_e, sym)
                 if container["arch"] == "arm64"
-                else analyze_region_x64(data, fn_s, fn_e)
+                else analyze_region_x64(data, fn_s, fn_e, sym)
             )
         evaluated.append((sym, fn, region))
 
