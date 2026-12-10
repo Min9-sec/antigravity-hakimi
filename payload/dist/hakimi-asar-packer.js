@@ -38,6 +38,7 @@ const {
   injectSshBootstrapSource,
   cleanRemoteManagerSource,
   injectRemoteManagerSource,
+  patchWcvBrowserRegistrySource,
   verifyCleanStructure,
 } = require('./modular-installer');
 
@@ -343,6 +344,16 @@ function packHakimiAsar(rawOpts = {}) {
         throw new Error('Syntax validation failed for wrapped dist/updater.js');
       }
       fs.writeFileSync(updaterPath, wrappedUpdater, 'utf8');
+    }
+
+    // 2.7 Optional self-retiring guard for upstream WebContentsView teardown audio-state-changed crash
+    const wcvRegistryPath = path.join(workDir, 'dist', 'wcvBrowserRegistry.js');
+    if (fs.existsSync(wcvRegistryPath)) {
+      const rawWcvRegistry = fs.readFileSync(wcvRegistryPath, 'utf8');
+      const patchedWcvRegistry = patchWcvBrowserRegistrySource(rawWcvRegistry);
+      if (patchedWcvRegistry !== rawWcvRegistry && validateSyntax(patchedWcvRegistry, 'dist/wcvBrowserRegistry.js')) {
+        fs.writeFileSync(wcvRegistryPath, patchedWcvRegistry, 'utf8');
+      }
     }
 
     // 3. Copy payload files into workDir/dist (using Buffer read/write so virtual app.asar sources work reliably)

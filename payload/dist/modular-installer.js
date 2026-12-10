@@ -429,6 +429,34 @@ function injectMainNetworkSource(source, networkModule = './hakimi-network') {
   return hookBlock + code;
 }
 
+const WCV_BROWSER_REGISTRY_PATCHES = [
+  {
+    re: /(isTabEffectivelyAudible\(entry\)\s*\{\r?\n(?:[ \t]*\/\/[^\r\n]*\r?\n)*)([ \t]*)const wc = entry\.view\.webContents;(\r?\n)\2return Boolean\(!wc\.isDestroyed\(\) &&/g,
+    replace: '$1$2const wc = entry?.view?.webContents;$3$2return Boolean(wc && !wc.isDestroyed() &&',
+  },
+  {
+    re: /(on\(['"]audio-state-changed['"],\s*\(event\)\s*=>\s*\{)(\r?\n)([ \t]*)(const prevAudible = Boolean\(entry\.lastEmittedAudible\);\r?\n\3entry\.audible = Boolean\(event\?\.audible\);\r?\n\3const nextAudible = this\.isTabEffectivelyAudible\(entry\);)/g,
+    replace:
+      '$1$2$3const liveWc = entry?.view?.webContents;$2$3if (!liveWc || liveWc.isDestroyed()) {$2$3    return;$2$3}$2$3$4',
+  },
+  {
+    re: /(toSnapshot\(entry\)\s*\{\r?\n(?:[ \t]*\/\/[^\r\n]*\r?\n)*)([ \t]*)const wc = entry\.view\.webContents;(\r?\n)\2const isAlive = !wc\.isDestroyed\(\);/g,
+    replace: '$1$2const wc = entry?.view?.webContents;$3$2const isAlive = Boolean(wc && !wc.isDestroyed());',
+  },
+];
+
+function patchWcvBrowserRegistrySource(source) {
+  if (!source || typeof source !== 'string') return source;
+  let code = source;
+  for (const { re, replace } of WCV_BROWSER_REGISTRY_PATCHES) {
+    const matches = code.match(re);
+    if (matches && matches.length === 1) {
+      code = code.replace(re, replace);
+    }
+  }
+  return code;
+}
+
 module.exports = {
   TAGS,
   WINDOW_LOAD_ANCHOR_RE,
@@ -452,5 +480,6 @@ module.exports = {
   injectSshBootstrapSource,
   cleanRemoteManagerSource,
   injectRemoteManagerSource,
+  patchWcvBrowserRegistrySource,
   verifyCleanStructure,
 };

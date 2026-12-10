@@ -2398,3 +2398,171 @@ test('tech drawer, 20s full-trajectory scan, and attachment_scan.py are removed 
 
   api.dispose();
 });
+
+test('packHakimiAsar guards upstream wcvBrowserRegistry teardown audio-state-changed crash and self-retires when fixed', () => {
+  const { EventEmitter } = require('events');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-wcv-audio-'));
+  try {
+    const srcTree = path.join(tmp, 'src');
+    fs.mkdirSync(path.join(srcTree, 'dist'), { recursive: true });
+    fs.mkdirSync(path.join(srcTree, 'node_modules', 'chrome-devtools-mcp', 'build'), { recursive: true });
+    fs.writeFileSync(path.join(srcTree, 'package.json'), JSON.stringify({ name: 'antigravity', main: 'dist/main.js' }));
+    fs.writeFileSync(path.join(srcTree, 'dist', 'main.js'), '"use strict";\n');
+    fs.writeFileSync(path.join(srcTree, 'dist', 'preload.js'), '"use strict";\n');
+    fs.writeFileSync(path.join(srcTree, 'node_modules', 'chrome-devtools-mcp', 'build', 'index.js'), 'console.log(1);\n');
+    const baseUtils = [
+      '"use strict";',
+      'const constants_1 = { WINDOW_ORIGIN: "http://127.0.0.1" };',
+      'function createWindow(url, storageManager) {',
+      '    const win = { loadURL() {} };',
+      '    void win.loadURL(url);',
+      '    return win;',
+      '}',
+      'const showOrCreateWindow = (port) => {',
+      '    const wins = [];',
+      '    if (wins.length > 0) {',
+      '        wins[0].focus();',
+      '    } else {',
+      '        createWindow(`${constants_1.WINDOW_ORIGIN}:${port}/`);',
+      '    }',
+      '};',
+      'function setupNodeWrapper(env) {',
+      '    return env;',
+      '}',
+    ].join('\n');
+    fs.writeFileSync(path.join(srcTree, 'dist', 'utils.js'), baseUtils, 'utf8');
+
+    const buggyWcvRegistry = [
+      '"use strict";',
+      'class WcvBrowserRegistry {',
+      '    isTabEffectivelyMuted() { return false; }',
+      '    isTabEffectivelyAudible(entry) {',
+      '        // eslint-disable-next-line @typescript-eslint/no-explicit-any',
+      '        const wc = entry.view.webContents;',
+      '        return Boolean(!wc.isDestroyed() &&',
+      '            entry.visible &&',
+      '            !this.isTabEffectivelyMuted(entry.tabKey, entry) &&',
+      '            (entry.audible ?? wc.isCurrentlyAudible?.()));',
+      '    }',
+      '    attachGuestListeners(entry) {',
+      '        const wc = entry.view.webContents;',
+      '        const emit = (type, extra) => {',
+      '            if (!entry.hubSender.isDestroyed()) {',
+      '                entry.hubSender.send("wcv:guest-event", { type, ...this.toSnapshot(entry), ...extra });',
+      '            }',
+      '        };',
+      '        const on = (event, listener) => wc.on?.(event, listener);',
+      '        on(\'audio-state-changed\', (event) => {',
+      '            const prevAudible = Boolean(entry.lastEmittedAudible);',
+      '            entry.audible = Boolean(event?.audible);',
+      '            const nextAudible = this.isTabEffectivelyAudible(entry);',
+      '            if (prevAudible !== nextAudible) {',
+      '                entry.lastEmittedAudible = nextAudible;',
+      '                entry.lastEmittedAudioMuted = this.isTabEffectivelyMuted(entry.tabKey, entry);',
+      '                emit(\'audio-state-changed\');',
+      '            }',
+      '        });',
+      '    }',
+      '    toSnapshot(entry) {',
+      '        // eslint-disable-next-line @typescript-eslint/no-explicit-any',
+      '        const wc = entry.view.webContents;',
+      '        const isAlive = !wc.isDestroyed();',
+      '        const liveUrl = isAlive ? wc.getURL?.() || \'\' : \'\';',
+      '        return {',
+      '            tabKey: entry.tabKey,',
+      '            url: liveUrl || entry.lastUrl,',
+      '            audible: this.isTabEffectivelyAudible(entry),',
+      '        };',
+      '    }',
+      '}',
+      'exports.WcvBrowserRegistry = WcvBrowserRegistry;',
+    ].join('\n');
+    fs.writeFileSync(path.join(srcTree, 'dist', 'wcvBrowserRegistry.js'), buggyWcvRegistry, 'utf8');
+
+    const runScenario = (sourceCode) => {
+      const mod = { exports: {} };
+      vm.runInNewContext(sourceCode, { exports: mod.exports, module: mod });
+      const reg = new mod.exports.WcvBrowserRegistry();
+      const wc = new EventEmitter();
+      let destroyed = false;
+      wc.isDestroyed = () => destroyed;
+      wc.getURL = () => 'https://example.com/video';
+      const sent = [];
+      const entry = {
+        tabKey: 'tab-1',
+        visible: true,
+        lastUrl: 'https://example.com/video',
+        view: { webContents: wc },
+        hubSender: { isDestroyed: () => false, send: (_ch, payload) => sent.push(payload) },
+      };
+      reg.attachGuestListeners(entry);
+      return { reg, wc, entry, sent, markDestroyed: () => { destroyed = true; } };
+    };
+
+    // Unpatched upstream 2.39.0 reproduces the exact crash once view.webContents clears
+    const unpatched = runScenario(buggyWcvRegistry);
+    unpatched.entry.view.webContents = undefined;
+    assert.throws(
+      () => unpatched.wc.emit('audio-state-changed', { audible: false }),
+      /Cannot read properties of undefined \(reading 'isDestroyed'\)/
+    );
+
+    const srcAsar = path.join(tmp, 'src.asar');
+    asarEngine.builtinAsar.createPackageWithOptions(srcTree, srcAsar, { unpackDir: '**/chrome-devtools-mcp' });
+    const stateDir = path.join(tmp, 'state');
+    const destAsar = path.join(tmp, 'Hakimi.app', 'Contents', 'Resources', 'app.asar');
+    const res = packHakimiAsar({ srcAsar, destAsar, stateDir, skipConfig: true });
+    assert.equal(res.ok, true);
+
+    const packedWcv = asarEngine.builtinAsar.extractFile(destAsar, 'dist/wcvBrowserRegistry.js').toString('utf8');
+    assert.notEqual(packedWcv, buggyWcvRegistry);
+
+    const patched = runScenario(packedWcv);
+    // Live tab continues emitting audio-state-changed normally
+    patched.wc.emit('audio-state-changed', { audible: true });
+    assert.equal(patched.entry.audible, true);
+    assert.equal(patched.entry.lastEmittedAudible, true);
+    assert.equal(patched.sent.length, 1);
+    assert.equal(patched.sent[0].audible, true);
+
+    // Teardown clears view.webContents while audio-state-changed still fires: no crash, no stale emit
+    patched.entry.view.webContents = undefined;
+    assert.doesNotThrow(() => patched.wc.emit('audio-state-changed', { audible: false }));
+    assert.equal(patched.entry.audible, true);
+    assert.equal(patched.sent.length, 1);
+    assert.equal(patched.reg.isTabEffectivelyAudible(patched.entry), false);
+    assert.deepEqual({ ...patched.reg.toSnapshot(patched.entry) }, {
+      tabKey: 'tab-1',
+      url: 'https://example.com/video',
+      audible: false,
+    });
+
+    // Destroyed webContents still attached on view also short-circuits cleanly
+    patched.entry.view.webContents = patched.wc;
+    patched.markDestroyed();
+    assert.doesNotThrow(() => patched.wc.emit('audio-state-changed', { audible: false }));
+    assert.equal(patched.sent.length, 1);
+
+    // Repacking already-patched ASAR is idempotent
+    fs.cpSync(`${srcAsar}.unpacked`, `${destAsar}.unpacked`, { recursive: true });
+    const repackedAsar = path.join(tmp, 'Repacked.app', 'Contents', 'Resources', 'app.asar');
+    packHakimiAsar({ srcAsar: destAsar, destAsar: repackedAsar, stateDir, skipConfig: true });
+    const repackedWcv = asarEngine.builtinAsar.extractFile(repackedAsar, 'dist/wcvBrowserRegistry.js').toString('utf8');
+    assert.equal(repackedWcv, packedWcv);
+
+    // Upstream-fixed or refactored wcvBrowserRegistry.js is left untouched without failing pack
+    const upstreamFixedWcv = '"use strict";\nclass WcvBrowserRegistry { isTabEffectivelyAudible(e) { return Boolean(e?.view?.webContents); } }\n';
+    fs.writeFileSync(path.join(srcTree, 'dist', 'wcvBrowserRegistry.js'), upstreamFixedWcv, 'utf8');
+    const fixedSrcAsar = path.join(tmp, 'fixed-src.asar');
+    asarEngine.builtinAsar.createPackageWithOptions(srcTree, fixedSrcAsar, { unpackDir: '**/chrome-devtools-mcp' });
+    const fixedDestAsar = path.join(tmp, 'FixedHakimi.app', 'Contents', 'Resources', 'app.asar');
+    const fixedRes = packHakimiAsar({ srcAsar: fixedSrcAsar, destAsar: fixedDestAsar, stateDir, skipConfig: true });
+    assert.equal(fixedRes.ok, true);
+    assert.equal(
+      asarEngine.builtinAsar.extractFile(fixedDestAsar, 'dist/wcvBrowserRegistry.js').toString('utf8'),
+      upstreamFixedWcv
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
