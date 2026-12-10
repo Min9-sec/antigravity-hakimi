@@ -1637,7 +1637,7 @@ async function handleRecordCalls(event, calls, deps = {}) {
 
   try {
     const remote = getRemote(event?.sender);
-    const hasFinalCall = Array.isArray(calls) && calls.some(c => c?.status === 'final');
+    const hasFinalCall = Array.isArray(calls) && calls.some(c => c?.status === 'final' && !c?.isHydratedBackfill);
     let recordOpts = deps.recordOptions || undefined;
     if (remote) {
       let remoteEmail = getCachedEmail(remote.hostId);

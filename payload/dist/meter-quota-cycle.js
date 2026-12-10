@@ -18,9 +18,12 @@ const CALIBRATION_MIN_ACCOUNT_DROP = 0.02;
 const MIN_DROP_TO_SETTLE = 1e-6;
 const MIN_RATE_SAMPLE_DROP = 0.0002;
 const MIN_RATE_SAMPLES = 3;
-const MAX_DROP_SAMPLES = 48;
+const MAX_DROP_SAMPLES = 128;
 const RATE_QUANTILE = 0.70;
 const OUTLIER_SPIKE_RATIO = 2.0;
+const MULTI_OUTLIER_SPIKE_RATIO = 3.0;
+const MULTI_OUTLIER_W_MULT = 4.0;
+const MAX_RATE_WEIGHT_MEDIAN_MULT = 2.0;
 const CONTAMINATION_RATIO_TOLERANCE = 1.25;
 const LEGACY_BLOCK_RATIO_TOLERANCE = 1.15;
 const LAG_CARRY_WINDOW_MS = 15 * 60 * 1000;
@@ -412,6 +415,7 @@ function collectGroupWeightedStatsForCycle(calls, email, groupKey, rawGroups, st
   const byModel = {};
   for (const call of calls) {
     if (!call || typeof call !== 'object') continue;
+    if (call.isHydratedBackfill) continue;
     const ts = getCallTimestampMs(call);
     if (!ts || ts < startedAt) continue;
     const callEmail = normalizeEmailKey(call.accountEmail || call.email || '');
@@ -479,6 +483,14 @@ function sanitizeDropSamples(raw) {
   return out;
 }
 
+function computeMedianNumber(values) {
+  if (!Array.isArray(values) || !values.length) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid];
+  return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
 function computeWeightedQuantileRate(validSamples, quantile = RATE_QUANTILE) {
   if (!Array.isArray(validSamples) || validSamples.length < MIN_RATE_SAMPLES) return null;
   const sorted = validSamples
@@ -488,20 +500,55 @@ function computeWeightedQuantileRate(validSamples, quantile = RATE_QUANTILE) {
   if (sorted.length < MIN_RATE_SAMPLES) return null;
 
   let pool = sorted;
-  const top = pool[pool.length - 1];
-  const second = pool[pool.length - 2];
-  if (top.r > second.r * OUTLIER_SPIKE_RATIO) {
-    pool = pool.slice(0, -1);
+  const n = pool.length;
+  // Multi-outlier upper-tail cliff pruning:
+  // 1) When >=2 huge-w backfill/lag spikes appear together (masking top/second <= 2.0),
+  //    drop the entire upper tail above the rate cliff while keeping a strict majority (>=3).
+  // 2) Keep the classic single-top spike guard (top.r > second.r * 2.0) for m = 1.
+  const maxMultiTrim = Math.floor((n - 1) / 2);
+  let cutIdx = n;
+  if (n >= MIN_RATE_SAMPLES + 2 && maxMultiTrim >= 2) {
+    const startIdx = Math.max(MIN_RATE_SAMPLES, n - maxMultiTrim);
+    for (let idx = startIdx; idx <= n - 2; idx++) {
+      const cliffRatio = pool[idx].r / pool[idx - 1].r;
+      if (!(cliffRatio > MULTI_OUTLIER_SPIKE_RATIO)) continue;
+      const bodyMedianW = computeMedianNumber(pool.slice(0, idx).map((s) => s.w));
+      let tailMinW = Infinity;
+      for (let j = idx; j < n; j++) {
+        if (pool[j].w < tailMinW) tailMinW = pool[j].w;
+      }
+      if (bodyMedianW > 0 && tailMinW > bodyMedianW * MULTI_OUTLIER_W_MULT) {
+        cutIdx = idx;
+        break;
+      }
+    }
+  }
+  if (cutIdx < n) {
+    pool = pool.slice(0, cutIdx);
+  } else if (pool.length >= MIN_RATE_SAMPLES) {
+    const top = pool[pool.length - 1];
+    const second = pool[pool.length - 2];
+    if (top.r > second.r * OUTLIER_SPIKE_RATIO) {
+      pool = pool.slice(0, -1);
+    }
   }
   if (pool.length < 2) return null;
 
-  const totalW = pool.reduce((sum, s) => sum + s.w, 0);
+  // Cap per-sample voting weight relative to medianW so no giant-w outlier can hijack the upper quantile.
+  const medianW = computeMedianNumber(pool.map((s) => s.w));
+  const weightCap = medianW > 0 ? medianW * MAX_RATE_WEIGHT_MEDIAN_MULT : Infinity;
+  let totalW = 0;
+  const cappedWeights = pool.map((s) => {
+    const ew = Math.min(s.w, weightCap);
+    totalW += ew;
+    return ew;
+  });
   if (!(totalW > 0)) return null;
   const targetW = totalW * quantile;
   let accW = 0;
-  for (const s of pool) {
-    accW += s.w;
-    if (accW >= targetW) return s.r;
+  for (let i = 0; i < pool.length; i++) {
+    accW += cappedWeights[i];
+    if (accW >= targetW) return pool[i].r;
   }
   return pool[pool.length - 1].r;
 }
@@ -612,6 +659,8 @@ function computeAttributedLocalDrop(samples, options = {}) {
   return {
     observedLocalDrop: Number(Math.max(0, total).toFixed(4)),
     firstSampleCredited: firstSampleCredited != null ? firstSampleCredited : 0,
+    trailingCarryDrop: Math.max(0, carryDrop),
+    lastSampleTs: prevTs != null ? prevTs : 0,
   };
 }
 
@@ -718,6 +767,7 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
         lastResetTime: resetTime,
         lastResetMs: resetMs,
         lastRemainingFraction: remainingFraction,
+        minRemainingFraction: remainingFraction,
         lastSeenAt: now,
         previousCycles: [],
       };
@@ -727,6 +777,11 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
 
     let resetReason = null;
     let nextStartedAt = now;
+    const prevReboundRef = isValidFraction(prev.minRemainingFraction)
+      ? (isValidFraction(prev.lastRemainingFraction)
+          ? Math.min(prev.lastRemainingFraction, prev.minRemainingFraction)
+          : prev.minRemainingFraction)
+      : prev.lastRemainingFraction;
 
     // 1. Natural expiry: previous reset deadline has passed
     if (prev.lastResetMs != null && now >= prev.lastResetMs) {
@@ -750,10 +805,10 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
     }
     // 3. Sudden quota rebound (Google mid-cycle reset or top-up without changing resetTime)
     else if (
-      prev.lastRemainingFraction != null &&
+      isValidFraction(prevReboundRef) &&
       (
-        (remainingFraction - prev.lastRemainingFraction) >= REBOUND_FRACTION_THRESHOLD ||
-        (remainingFraction >= FULL_REBOUND_TARGET_FRACTION && prev.lastRemainingFraction <= FULL_REBOUND_MIN_PREV_FRACTION)
+        (remainingFraction - prevReboundRef) >= REBOUND_FRACTION_THRESHOLD ||
+        (remainingFraction >= FULL_REBOUND_TARGET_FRACTION && prevReboundRef <= FULL_REBOUND_MIN_PREV_FRACTION)
       )
     ) {
       resetReason = 'fraction_rebounded';
@@ -790,6 +845,7 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
         lastResetTime: resetTime,
         lastResetMs: resetMs,
         lastRemainingFraction: remainingFraction,
+        minRemainingFraction: remainingFraction,
         lastSeenAt: now,
         previousCycles: archivePreviousCycle(prev, now, resetReason),
       };
@@ -832,12 +888,21 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
       }
 
       const cap = maxPossible != null ? maxPossible : Math.max(0, 1 - remainingFraction);
+      // Track monotonic low-water mark within a cycle so stale-cache/multi-window upward bounces
+      // cannot rewind the baseline and double/triple-count the same quota drop.
+      const prevDropBaseline = isValidFraction(prev.minRemainingFraction)
+        ? prev.minRemainingFraction
+        : (isValidFraction(prev.lastRemainingFraction) ? prev.lastRemainingFraction : null);
+      const nextMinRemainingFraction =
+        prevDropBaseline != null
+          ? Math.min(prevDropBaseline, remainingFraction)
+          : remainingFraction;
       if (
         calls &&
-        isValidFraction(prev.lastRemainingFraction) &&
-        remainingFraction < prev.lastRemainingFraction - MIN_DROP_TO_SETTLE
+        isValidFraction(prevDropBaseline) &&
+        remainingFraction < prevDropBaseline - MIN_DROP_TO_SETTLE
       ) {
-        const drop = prev.lastRemainingFraction - remainingFraction;
+        const drop = prevDropBaseline - remainingFraction;
         const currentStats = collectGroupWeightedStatsForCycle(
           getDedupedCalls(),
           email,
@@ -870,6 +935,36 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
           samplesMutated = true;
           nextSettledWeighted = currentWeighted;
           nextSettledModelWeights = currentStats.byModel;
+        } else if (currentWeighted === nextSettledWeighted && nextDropSamples.length > 0) {
+          // Delayed server deduction after the user stopped typing:
+          // if the most recent local sample still has unpaid carryDrop within LAG_CARRY_WINDOW_MS,
+          // absorb up to that local carry budget into the last sample (without extending its ts).
+          const preEval = computeAttributedLocalDrop(nextDropSamples, {
+            archivedObservedLocalDrop: nextArchivedDrop,
+            legacyObservedLocalDrop: nextLegacyDrop,
+            legacySettledWeightedTokens: nextLegacyWeighted,
+          });
+          const lastIdx = nextDropSamples.length - 1;
+          const lastSample = nextDropSamples[lastIdx];
+          const lastTs = Number(lastSample?.ts) || preEval.lastSampleTs || 0;
+          if (
+            preEval.trailingCarryDrop > MIN_DROP_TO_SETTLE &&
+            lastTs > 0 &&
+            now >= lastTs &&
+            (now - lastTs) <= LAG_CARRY_WINDOW_MS
+          ) {
+            const catchUp =
+              drop <= preEval.trailingCarryDrop * CONTAMINATION_RATIO_TOLERANCE
+                ? drop
+                : preEval.trailingCarryDrop;
+            if (catchUp > MIN_DROP_TO_SETTLE) {
+              nextDropSamples[lastIdx] = {
+                ...lastSample,
+                d: Number((Number(lastSample.d) + catchUp).toFixed(6)),
+              };
+              samplesMutated = true;
+            }
+          }
         } else if (currentWeighted < nextSettledWeighted) {
           nextSettledWeighted = currentWeighted;
           nextSettledModelWeights = currentStats.byModel;
@@ -923,6 +1018,7 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
         prev.lastResetTime !== resetTime ||
         prev.lastResetMs !== resetMs ||
         prev.lastRemainingFraction !== remainingFraction ||
+        prev.minRemainingFraction !== nextMinRemainingFraction ||
         prev.cycleStartRemainingFraction !== nextStartFrac ||
         (Number(prev.observedLocalDrop) || 0) !== nextObservedLocalDrop ||
         (Number(prev.archivedObservedLocalDrop) || 0) !== nextArchivedDrop ||
@@ -952,6 +1048,7 @@ function reconcileAccountQuotaCycles(store, accountEmail, quotaGroups, options =
           lastResetTime: resetTime,
           lastResetMs: resetMs,
           lastRemainingFraction: remainingFraction,
+          minRemainingFraction: nextMinRemainingFraction,
           lastSeenAt: now,
         };
         if (nextAnchorSettledWeighted != null) {
@@ -1101,6 +1198,7 @@ function buildQuotaCycleSummary(options = {}) {
 
   for (const call of dedupedCalls) {
     if (!call || typeof call !== 'object') continue;
+    if (call.isHydratedBackfill) continue;
     const ts = getCallTimestampMs(call);
     if (!ts) continue;
 
@@ -1449,6 +1547,7 @@ function manualResetAccountQuotaCycle(store, accountEmail, options = {}) {
         lastResetTime: picked.bucket.resetTime || null,
         lastResetMs: parseIsoMs(picked.bucket.resetTime),
         lastRemainingFraction: picked.bucket.remainingFraction,
+        minRemainingFraction: picked.bucket.remainingFraction,
         lastSeenAt: now,
         previousCycles: [],
       };
@@ -1500,6 +1599,7 @@ function manualResetAccountQuotaCycle(store, accountEmail, options = {}) {
       lastResetTime: curResetTime,
       lastResetMs: curResetMs,
       lastRemainingFraction: isValidFraction(curFrac) ? curFrac : null,
+      minRemainingFraction: isValidFraction(curFrac) ? curFrac : null,
       lastSeenAt: now,
       previousCycles: archivePreviousCycle(prev, now, 'manual_reset'),
     };

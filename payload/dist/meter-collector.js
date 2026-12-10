@@ -563,10 +563,11 @@ function recordModelCalls(newCalls = [], options = {}) {
     const speedProgressed = !hasSpeedMetrics(existing) && hasSpeedMetrics(call) && isValidSpeedSample(call);
     const modelExactProgressed = !existing.modelExactId && Boolean(call.modelExactId);
     const accountEmailProgressed = !existing.accountEmail && Boolean(incomingEmail);
+    const backfillCleared = Boolean(existing.isHydratedBackfill) && !call.isHydratedBackfill;
     const isStaleRollback = (existing.status === 'final' && call.status !== 'final') ||
       (existing.status === 'final' && (call.outputTokens || 0) < (existing.outputTokens || 0));
 
-    if (!isStaleRollback && (stateProgressed || usageProgressed || speedProgressed || modelExactProgressed || accountEmailProgressed)) {
+    if (!isStaleRollback && (stateProgressed || usageProgressed || speedProgressed || modelExactProgressed || accountEmailProgressed || backfillCleared)) {
       const preservedEmail = existing.accountEmail || incomingEmail || undefined;
       const preservedRemote = existing.remoteHostId || callRemoteHostId;
       const preservedRemoteLabel = existing.remoteLabel || callRemoteLabel;
@@ -588,6 +589,9 @@ function recordModelCalls(newCalls = [], options = {}) {
         timestamp: preservedTimestamp,
         updatedAt: Date.now()
       };
+      if (!existing.isHydratedBackfill || !call.isHydratedBackfill) {
+        delete mergedRec.isHydratedBackfill;
+      }
       if (preservedEmail) mergedRec.accountEmail = preservedEmail;
       if (preservedRemote) {
         mergedRec.remoteHostId = preservedRemote;
@@ -1595,6 +1599,7 @@ function aggregateRemoteTokenUsage(store, options = {}) {
   // or belong to an unsynced host (e.g. non-passwordless SSH / missing python3 fallback).
   for (const call of ledgerCalls) {
     if (!call || typeof call !== 'object' || !call.remoteHostId) continue;
+    if (call.isHydratedBackfill) continue;
     if (call.status && call.status !== 'final') continue;
     if (isSyntheticCall(call.callId, call)) continue;
     const rawHostId = String(call.remoteHostId).trim();

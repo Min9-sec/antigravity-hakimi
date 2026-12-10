@@ -4302,7 +4302,7 @@
   const REQUEST_POLL_VISIBLE_MS = 3000;
   const REQUEST_POLL_HIDDEN_MS = 30000;
   const state = {
-    route: null, count: 0, latest: null, requestAt: 0, requestError: '',
+    route: null, routeHydrated: false, count: 0, latest: null, requestAt: 0, requestError: '',
     requestBusy: false, requestNext: 0, generation: 0, controllers: new Set(),
     modelQuotaConfigs: [], modelQuotaGroups: [], quotaSynced: false,
     disposed: false, layoutMode: 'wide', tooltipOpen: false,
@@ -19383,7 +19383,7 @@
   async function recordModelCallsRemote(calls) {
     if (!calls || !calls.length) return;
     let changed = false;
-    const hasFinalCall = calls.some(c => c?.status === 'final');
+    const hasFinalCall = calls.some(c => c?.status === 'final' && !c?.isHydratedBackfill);
     try {
       if (typeof window !== 'undefined' && typeof window.contextMeterAPI?.recordCalls === 'function') {
         const res = await window.contextMeterAPI.recordCalls(calls);
@@ -20919,18 +20919,38 @@
       }
       if (generation !== state.generation || state.disposed) return;
       const rows = data.generatorMetadata || [];
+      const isInitialRouteHydration = !state.routeHydrated && offset === 0;
+      if (rows.length > 0) state.routeHydrated = true;
       state.count = rows.length ? offset + rows.length : 0;
       if (!state.sessionCallsMap) state.sessionCallsMap = new Map();
-      const parsedCalls = [];
+      const parsedEntries = [];
       const modelConfigsList = state.cascadeModelConfigs || [];
       const callSource = getRemoteSshMeta() ? 'ssh' : 'desktop';
+      let timelessInitialFinalCount = 0;
       for (let i = 0; i < rows.length; i++) {
-        const call = parseGeneratorCall ? parseGeneratorCall(rows[i], id, callSource, { cascadeModelConfigs: modelConfigsList }) : null;
+        const rawRow = rows[i];
+        const call = parseGeneratorCall ? parseGeneratorCall(rawRow, id, callSource, { cascadeModelConfigs: modelConfigsList }) : null;
         if (call && call.callId) {
+          const hasExplicitRowTs = Boolean(
+            rawRow && (rawRow.created_at || rawRow.createdAt || rawRow.timestamp || rawRow.date)
+          );
+          if (isInitialRouteHydration && call.status === 'final' && !hasExplicitRowTs) {
+            timelessInitialFinalCount++;
+          }
           state.sessionCallsMap.set(call.callId, call);
-          parsedCalls.push(call);
+          parsedEntries.push({ call, hasExplicitRowTs });
         }
       }
+      const markInitialTimelessAsBackfill = isInitialRouteHydration && timelessInitialFinalCount >= 4;
+      if (markInitialTimelessAsBackfill) {
+        for (let i = 0; i < parsedEntries.length; i++) {
+          const entry = parsedEntries[i];
+          if (entry.call.status === 'final' && !entry.hasExplicitRowTs) {
+            entry.call.isHydratedBackfill = true;
+          }
+        }
+      }
+      const parsedCalls = parsedEntries.map(entry => entry.call);
       state.sessionCalls = Array.from(state.sessionCallsMap.values());
       if (parsedCalls.length) {
         if (!state.reportedFinalCallIds) state.reportedFinalCallIds = new Set();
@@ -20985,7 +21005,7 @@
       if (state.reportedFinalCallIds) state.reportedFinalCallIds.clear();
       if (state.reportedFinalCallOutputs) state.reportedFinalCallOutputs.clear();
       Object.assign(state, {
-        route: id, count: 0, latest: null, sessionCalls: [],
+        route: id, routeHydrated: false, count: 0, latest: null, sessionCalls: [],
         requestAt: 0, requestError: '', requestBusy: false, requestNext: 0,
         reportedFinalCallIds: state.reportedFinalCallIds || new Set(),
         reportedFinalCallOutputs: state.reportedFinalCallOutputs || new Map()

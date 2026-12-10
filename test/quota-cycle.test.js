@@ -1843,3 +1843,525 @@ test('same-account SSH calls credit carpool drop attribution, deduplicate shared
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('multi-outlier spike pruning and capped weights prevent dual replay spikes from collapsing observedLocalDrop', () => {
+  const email = 'dual-spike@example.com';
+  const resetIso = '2026-12-13T03:09:27Z';
+  const t0 = Date.parse('2026-12-05T22:05:12Z');
+
+  // Reproduces real-world 2-outlier masking: two huge-w / tiny-d spikes (top/second = 1.77 < 2.0)
+  // alongside clean ~1.1B samples and a legacy v2 block.
+  const store = {
+    version: '1.0.0',
+    updatedAt: '',
+    accounts: {
+      [email]: {
+        config: { weights: { input: 1, output: 4, cacheRead: 0.1 }, groups: {} },
+        groups: {
+          'gemini-models': {
+            groupKey: 'gemini-models',
+            displayName: 'Gemini Models',
+            window: 'weekly',
+            cycleId: 'cyc_dual_spike',
+            startedAt: t0,
+            startedAtIso: new Date(t0).toISOString(),
+            resetReason: 'reset_time_shifted',
+            allowUnassignedLegacy: false,
+            cycleStartRemainingFraction: 1,
+            observedLocalDrop: 0.0068,
+            archivedObservedLocalDrop: 0.0001,
+            legacyObservedLocalDrop: 0.0666,
+            legacySettledWeightedTokens: 15_110_620,
+            lastSettledWeightedTokens: 35_000_000,
+            accountingVersion: 3,
+            localDropTracked: true,
+            lastResetTime: resetIso,
+            lastResetMs: Date.parse(resetIso),
+            lastRemainingFraction: 0.742,
+            lastSeenAt: t0 + 4 * 86400_000,
+            previousCycles: [],
+            dropSamples: [
+              { w: 280_232, d: 0.000210, ts: t0 + 100_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 300_239, d: 0.000364, ts: t0 + 200_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 389_899, d: 0.000312, ts: t0 + 300_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 431_634, d: 0.000332, ts: t0 + 400_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 409_537, d: 0.000343, ts: t0 + 500_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 1_049_732, d: 0.000788, ts: t0 + 600_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 511_047, d: 0.000553, ts: t0 + 700_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 851_611, d: 0.000768, ts: t0 + 800_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 1_032_418, d: 0.000859, ts: t0 + 900_000, modelKey: 'product:google:gemini-4-neon' },
+              // Two masking backfill spikes (2.29e10 and 4.04e10, ratio = 1.77 < 2.0, holding >70% of raw w!)
+              { w: 5_608_414, d: 0.000245, ts: t0 + 3_000_000, modelKey: 'product:google:gemini-4-neon' },
+              { w: 8_446_799, d: 0.000209, ts: t0 + 6_000_000, modelKey: 'product:google:gemini-4-neon' },
+            ],
+          },
+        },
+      },
+    },
+  };
+
+  const sum = buildQuotaCycleSummary({
+    accountEmail: email,
+    quotaGroups: [{ displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.742, resetTime: resetIso }] }],
+    calls: [
+      {
+        callId: 'cycle_agg',
+        accountEmail: email,
+        model: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 35_000_000,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        timestamp: t0 + 500_000,
+      },
+    ],
+    store,
+    now: t0 + 7_000_000,
+  });
+
+  // Self-heals legacy (15.11M / ~1.25B ≈ 1.21%) + clean samples (~0.45%) + spike d (~0.05%) ≈ 1.7%-2.0%,
+  // NEVER crushed down to 0.08% by 4.04e10!
+  assert.ok(
+    sum.groups[0].observedLocalDrop >= 0.015 && sum.groups[0].observedLocalDrop <= 0.024,
+    `expected self-healed drop ~1.7%-2.0%, got ${sum.groups[0].observedLocalDrop}`
+  );
+
+  // Heavy carpool (6 contaminated + 2 clean) must NOT trim the 2 clean samples and still strips teammate drops
+  const carpoolStore = { version: '1.0.0', updatedAt: '', accounts: {} };
+  const carpoolCalls = [];
+  const carpoolEmail = 'heavy-carpool@example.com';
+  reconcileAccountQuotaCycles(carpoolStore, carpoolEmail, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 1.0, resetTime: resetIso }] },
+  ], { now: t0, calls: carpoolCalls });
+  let cFrac = 1.0;
+  const carpoolSteps = [
+    { w: 150_000, d: 0.0030 }, // teammate contaminated (5e7)
+    { w: 180_000, d: 0.0025 }, // contaminated (7.2e7)
+    { w: 160_000, d: 0.0020 }, // contaminated (8e7)
+    { w: 200_000, d: 0.0020 }, // contaminated (1e8)
+    { w: 190_000, d: 0.0015 }, // contaminated (1.27e8)
+    { w: 220_000, d: 0.0015 }, // contaminated (1.47e8)
+    { w: 400_000, d: 0.00036 }, // clean (~1.11e9)
+    { w: 450_000, d: 0.00040 }, // clean (~1.125e9)
+  ];
+  carpoolSteps.forEach((st, idx) => {
+    const ts = t0 + (idx + 1) * 20 * 60_000;
+    carpoolCalls.push({
+      callId: `hc_${idx}`,
+      accountEmail: carpoolEmail,
+      model: 'Gemini 4 Neon (High)',
+      inputTokens: st.w,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      timestamp: ts - 30_000,
+    });
+    cFrac = Number((cFrac - st.d).toFixed(6));
+    reconcileAccountQuotaCycles(carpoolStore, carpoolEmail, [
+      { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: cFrac, resetTime: resetIso }] },
+    ], { now: ts, calls: carpoolCalls });
+  });
+  const totalW = carpoolSteps.reduce((a, b) => a + b.w, 0);
+  const expectedLocal = totalW / 1.11e9;
+  const gotDrop = carpoolStore.accounts[carpoolEmail].groups['gemini-models'].observedLocalDrop;
+  assert.ok(
+    gotDrop >= expectedLocal * 0.7 && gotDrop <= expectedLocal * 1.4,
+    `expected carpool local drop near ${expectedLocal.toFixed(4)}, got ${gotDrop}`
+  );
+});
+
+test('monotonic low-water mark eliminates stale-cache ping-pong duplicate drops while preserving rebound reset', () => {
+  const email = 'pingpong@example.com';
+  const resetIso = '2026-12-13T03:00:00Z';
+  const t0 = Date.parse('2026-12-06T00:00:00Z');
+  const store = { version: '1.0.0', updatedAt: '', accounts: {} };
+  const calls = [];
+
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 1.0, resetTime: resetIso }] },
+  ], { now: t0, calls });
+
+  // First real drop: 1.000 -> 0.990 (-0.010)
+  calls.push({
+    callId: 'pp_1',
+    accountEmail: email,
+    model: 'Gemini 4 Neon (XHigh)',
+    inputTokens: 10_000_000,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    timestamp: t0 + 60_000,
+  });
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.990, resetTime: resetIso }] },
+  ], { now: t0 + 120_000, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].dropSamples.length, 1);
+  assert.equal(store.accounts[email].groups['gemini-models'].minRemainingFraction, 0.990);
+
+  // Stale cache from another window reports higher 0.995 -> must NOT rewind low-water mark
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.995, resetTime: resetIso }] },
+  ], { now: t0 + 140_000, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].minRemainingFraction, 0.990);
+
+  // Fresh window reports 0.990 again after another local call -> MUST NOT record a phantom duplicate 0.005 drop!
+  calls.push({
+    callId: 'pp_2',
+    accountEmail: email,
+    model: 'Gemini 4 Neon (XHigh)',
+    inputTokens: 5_000_000,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    timestamp: t0 + 150_000,
+  });
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.990, resetTime: resetIso }] },
+  ], { now: t0 + 160_000, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].dropSamples.length, 1);
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.010);
+
+  // Real new drop below low-water mark: 0.990 -> 0.985 (-0.005) records once and advances low-water mark
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.985, resetTime: resetIso }] },
+  ], { now: t0 + 200_000, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].dropSamples.length, 2);
+  assert.equal(store.accounts[email].groups['gemini-models'].dropSamples[1].d, 0.005);
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.015);
+  assert.equal(store.accounts[email].groups['gemini-models'].minRemainingFraction, 0.985);
+
+  // Full rebound reset still triggers even if a stale bounce nudged lastRemainingFraction above 0.95
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.940, resetTime: resetIso }] },
+  ], { now: t0 + 300_000, calls });
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.955, resetTime: resetIso }] },
+  ], { now: t0 + 320_000, calls });
+  const beforeReboundId = store.accounts[email].groups['gemini-models'].cycleId;
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 1.0, resetTime: resetIso }] },
+  ], { now: t0 + 360_000, calls });
+  assert.notEqual(store.accounts[email].groups['gemini-models'].cycleId, beforeReboundId);
+  assert.equal(store.accounts[email].groups['gemini-models'].resetReason, 'fraction_rebounded');
+});
+
+test('delayed quota drop after user stops typing absorbs unpaid local carryDrop within 15m without crediting teammate excess', () => {
+  const email = 'idle-lag@example.com';
+  const resetIso = '2026-12-13T03:00:00Z';
+  const t0 = Date.parse('2026-12-06T00:00:00Z');
+  const store = { version: '1.0.0', updatedAt: '', accounts: {} };
+  const calls = [];
+
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 1.0, resetTime: resetIso }] },
+  ], { now: t0, calls });
+
+  // Establish clean ~1.0B rate across 3 normal intervals
+  let rem = 1.0;
+  for (let i = 0; i < 3; i++) {
+    const ts = t0 + (i + 1) * 20 * 60_000;
+    calls.push({
+      callId: `base_${i}`,
+      accountEmail: email,
+      model: 'Gemini 4 Neon (XHigh)',
+      inputTokens: 10_000_000,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      timestamp: ts - 30_000,
+    });
+    rem = Number((rem - 0.010).toFixed(6));
+    reconcileAccountQuotaCycles(store, email, [
+      { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: rem, resetTime: resetIso }] },
+    ], { now: ts, calls });
+  }
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.03);
+
+  // Heavy burst (10M -> expected ~0.010) but Google initially settles only 0.001 (carry = 0.009)
+  const tBurst = t0 + 80 * 60_000;
+  calls.push({
+    callId: 'burst_1',
+    accountEmail: email,
+    model: 'Gemini 4 Neon (XHigh)',
+    inputTokens: 10_000_000,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    timestamp: tBurst - 30_000,
+  });
+  rem = Number((rem - 0.001).toFixed(6));
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: rem, resetTime: resetIso }] },
+  ], { now: tBurst, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.031);
+
+  // User stops typing (deltaW = 0); 5 minutes later, delayed drop 0.009 + teammate 0.040 = 0.049 arrives
+  const tCatchUp = tBurst + 5 * 60_000;
+  rem = Number((rem - 0.049).toFixed(6));
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: rem, resetTime: resetIso }] },
+  ], { now: tCatchUp, calls });
+  // Only our unpaid 0.009 carry is absorbed (total = 0.040), teammate's 0.040 is strictly excluded!
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.04);
+
+  // Another idle drop 3 minutes later (carry already exhausted) must credit 0
+  rem = Number((rem - 0.020).toFixed(6));
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: rem, resetTime: resetIso }] },
+  ], { now: tCatchUp + 3 * 60_000, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.04);
+
+  // Another partial burst whose catch-up arrives > 15m later must NOT absorb expired carry
+  const tBurst2 = t0 + 140 * 60_000;
+  calls.push({
+    callId: 'burst_2',
+    accountEmail: email,
+    model: 'Gemini 4 Neon (XHigh)',
+    inputTokens: 10_000_000,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    timestamp: tBurst2 - 30_000,
+  });
+  rem = Number((rem - 0.001).toFixed(6));
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: rem, resetTime: resetIso }] },
+  ], { now: tBurst2, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.041);
+
+  rem = Number((rem - 0.020).toFixed(6));
+  reconcileAccountQuotaCycles(store, email, [
+    { displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: rem, resetTime: resetIso }] },
+  ], { now: tBurst2 + 20 * 60_000, calls });
+  assert.equal(store.accounts[email].groups['gemini-models'].observedLocalDrop, 0.041);
+});
+
+test('isHydratedBackfill excludes bulk historical conversation replay from quota cycle, SSH heatmap, and turn triggers while preserving real calls', async () => {
+  const email = 'backfill-guard@example.com';
+  const resetIso = '2026-12-13T03:00:00Z';
+  const t0 = Date.parse('2026-12-06T00:00:00Z');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-backfill-guard-'));
+  try {
+    // 1. handleRecordCalls must NOT trigger markConversationTurnCompleted or markRemoteHostTokenDirty for backfill-only batches
+    const markedTurns = [];
+    const markedDirty = [];
+    const sshEvt = { sender: { id: 88 } };
+    const allowLocal = () => new URL('https://127.0.0.1:45678/');
+    const sshMeta = () => ({ kind: 'ssh', hostId: 'gpu-replay', label: 'GPU Replay' });
+
+    const backfillCalls = Array.from({ length: 5 }, (_, i) => ({
+      callId: `hist_backfill_${i}`,
+      source: 'ssh',
+      cascadeId: 'old-conv-uuid',
+      model: 'Gemini 4 Neon (XHigh)',
+      inputTokens: 1_000_000,
+      outputTokens: 50_000,
+      cacheReadTokens: 0,
+      status: 'final',
+      isHydratedBackfill: true,
+      timestamp: t0 + 3600_000,
+    }));
+
+    const bfRes = await handleRecordCalls(sshEvt, backfillCalls, {
+      isLocalMainFrameSender: allowLocal,
+      getRemoteBackendForSender: sshMeta,
+      getCachedRemoteHostEmail: () => email,
+      recordOptions: { agDir: tmpDir },
+      markConversationTurnCompleted: (h) => markedTurns.push(h),
+      markRemoteHostTokenDirty: (h) => markedDirty.push(h),
+    });
+    assert.equal(bfRes.ok, true);
+    assert.deepEqual(markedTurns, [], 'backfill-only batch must not burn quota forceRefresh cooldown');
+    assert.deepEqual(markedDirty, [], 'backfill-only batch must not trigger SSH dirty resync');
+
+    // 2. Backfill calls must NOT pollute quota cycle weightedTokens / dropSamples or SSH daily heatmap
+    const res = await collectTokenHistoryAsync({
+      agDir: tmpDir,
+      agCliDir: path.join(tmpDir, 'cli'),
+      force: true,
+      now: t0 + 3700_000,
+      userStatus: { userStatus: { email, userTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' } } },
+      quotaSummary: { response: { groups: [{ displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.99, resetTime: resetIso }] }] } },
+    });
+    assert.equal(res.quotaCycleSummary.groups[0].weightedTokens, 0);
+    assert.equal(res.quotaCycleSummary.groups[0].observedLocalDrop, 0);
+    assert.equal(res.sources.ssh.hostsCount, 0, 'backfill-only SSH calls must not fabricate today heatmap totals');
+
+    // 3. Real live call recorded earlier must NEVER be downgraded to isHydratedBackfill when reopened later
+    recordModelCalls([
+      {
+        callId: 'real_live_1',
+        source: 'ssh',
+        remoteHostId: 'gpu-replay',
+        model: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 200_000,
+        outputTokens: 10_000,
+        status: 'final',
+        timestamp: t0 + 3800_000,
+      },
+    ], { agDir: tmpDir, accountEmail: email });
+    recordModelCalls([
+      {
+        callId: 'real_live_1',
+        source: 'ssh',
+        remoteHostId: 'gpu-replay',
+        model: 'Gemini 4 Neon (XHigh)',
+        modelExactId: 'model_placeholder_m535',
+        inputTokens: 200_000,
+        outputTokens: 10_000,
+        status: 'final',
+        isHydratedBackfill: true,
+        timestamp: t0 + 7200_000,
+      },
+    ], { agDir: tmpDir, accountEmail: email });
+    const ledger = loadPricingLedger(tmpDir);
+    assert.equal(ledger.calls.real_live_1.isHydratedBackfill, undefined);
+    assert.equal(ledger.calls.real_live_1.timestamp, t0 + 3800_000);
+
+    // 4. Renderer requestPoll tags >=4 timeless initial rows as isHydratedBackfill, then keeps subsequent new turns live,
+    //    and leaves fresh conversations with <4 initial turns untagged
+    const recordedBatches = [];
+    let tickFn = null;
+    let pollStep = 0;
+    const makeRow = (id, outTok) => ({
+      chatModel: {
+        modelDisplayName: 'Gemini 4 Neon (XHigh)',
+        finishReason: 'STOP',
+        usage: { responseId: id, inputTokens: 10000, outputTokens: outTok, cacheReadTokens: 0 },
+      },
+    });
+    function* walkNodes(r) { yield r; for (const c of r.children) yield* walkNodes(c); }
+    const fakeEl = (tag = 'div') => {
+      const node = {
+        tagName: String(tag).toUpperCase(), id: '', className: '', children: [], parentElement: null, hidden: false,
+        shadowRoot: null, attributes: new Map(),
+        style: { setProperty() {}, getPropertyValue() { return ''; }, removeProperty() {} },
+        classList: { contains() { return false; }, add() {}, remove() {}, toggle() {} },
+        get isConnected() { return true; },
+        get textContent() { return ''; }, set textContent(_) {},
+        set innerHTML(html) {
+          this.children = [];
+          const stripped = String(html || '').replace(/<style\b[\s\S]*?<\/style>/gi, '');
+          const tagRe = /<([a-z][a-z0-9-]*)\b([^>]*)>/gi;
+          let m;
+          while ((m = tagRe.exec(stripped)) !== null) {
+            const ch = fakeEl(m[1]);
+            const attrRe = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+            let am;
+            while ((am = attrRe.exec(m[2] || '')) !== null) {
+              if (am[1] === 'id') ch.id = am[2] ?? '';
+              else if (am[1] === 'hidden') ch.hidden = true;
+              ch.attributes.set(am[1], am[2] ?? '');
+            }
+            ch.parentElement = this;
+            this.children.push(ch);
+          }
+        },
+        attachShadow() { this.shadowRoot = fakeEl('shadow-root'); return this.shadowRoot; },
+        appendChild(c) { c.parentElement = this; this.children.push(c); return c; },
+        insertBefore(c) { c.parentElement = this; this.children.push(c); return c; },
+        remove() {}, replaceChildren() { this.children = []; }, contains() { return false; }, closest() { return null; },
+        setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'id') this.id = String(v); if (k === 'hidden') this.hidden = true; },
+        getAttribute(k) { return this.attributes.get(k) ?? null; },
+        hasAttribute(k) { return this.attributes.has(k); },
+        removeAttribute(k) { this.attributes.delete(k); if (k === 'hidden') this.hidden = false; },
+        getBoundingClientRect() { return { left: 0, top: 0, width: 200, height: 32, right: 200, bottom: 32 }; },
+        addEventListener() {}, removeEventListener() {},
+        getElementById(id) { for (const n of walkNodes(this)) if (n.id === id) return n; return null; },
+        querySelector() { return null; }, querySelectorAll() { return []; },
+      };
+      return node;
+    };
+    const doc = {
+      hidden: false, documentElement: fakeEl('html'), head: fakeEl('head'), body: fakeEl('body'),
+      createElement: fakeEl, createElementNS: (_ns, t) => fakeEl(t), createTextNode: () => fakeEl('#text'),
+      getElementById: (id) => doc.body.getElementById(id), querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {},
+    };
+    const sandbox = {
+      console, Date, Math, JSON, Number, String, Boolean, Array, Object, Map, Set, RegExp, Promise, Error, URL, AbortController,
+      document: doc,
+      location: { protocol: 'https:', hostname: '127.0.0.1', pathname: '/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
+      navigator: { platform: 'MacIntel', language: 'zh-CN' },
+      localStorage: { _m: new Map(), getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); } },
+      matchMedia: () => ({ matches: true, addEventListener: () => {} }),
+      getComputedStyle: () => ({ backgroundColor: 'rgb(24,24,24)', display: 'block', visibility: 'visible', opacity: '1' }),
+      setInterval: (fn, ms) => { if (ms === 500 && !tickFn) tickFn = fn; return 1; },
+      clearInterval: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      contextMeterAPI: {
+        getTokenHistory: async () => null,
+        getSessionMetadata: async () => {
+          pollStep += 1;
+          if (pollStep === 1) {
+            return {
+              ok: true,
+              data: {
+                generatorMetadata: [
+                  makeRow('r1', 100), makeRow('r2', 200), makeRow('r3', 300),
+                  makeRow('r4', 400), makeRow('r5', 500),
+                ],
+              },
+            };
+          }
+          if (pollStep === 2) {
+            return {
+              ok: true,
+              data: {
+                generatorMetadata: [
+                  makeRow('r3', 300), makeRow('r4', 400), makeRow('r5', 500), makeRow('r6_new', 600),
+                ],
+              },
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              generatorMetadata: [makeRow('fresh_1', 150), makeRow('fresh_2', 250)],
+            },
+          };
+        },
+        recordCalls: async (batch) => {
+          recordedBatches.push(batch);
+          return { ok: true, changed: true };
+        },
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    const coreSrc = fs.readFileSync(path.join(ROOT, 'payload', 'dist', 'meter-core.js'), 'utf8');
+    const rendererSrc = fs.readFileSync(path.join(ROOT, 'payload', 'dist', 'meter-renderer.js'), 'utf8');
+    vm.runInNewContext(`${coreSrc}\n${rendererSrc}`, sandbox, { filename: 'backfill-renderer-test.js' });
+
+    assert.equal(typeof tickFn, 'function');
+    // Startup tick() already triggered initial poll #1
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(recordedBatches.length, 1);
+    assert.equal(recordedBatches[0].length, 5);
+    assert.equal(recordedBatches[0].every((c) => c.isHydratedBackfill === true), true);
+
+    // Advance clock past REQUEST_POLL_VISIBLE_MS (3000ms) for poll #2 -> new turn r6_new must NOT be marked backfill
+    const origNow = Date.now;
+    try {
+      Date.now = () => origNow() + 10_000;
+      tickFn();
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(recordedBatches.length, 2);
+      assert.equal(recordedBatches[1].length, 1);
+      assert.equal(recordedBatches[1][0].callId, 'r6_new');
+      assert.equal(recordedBatches[1][0].isHydratedBackfill, undefined);
+
+      // Switch to a brand-new conversation with only 2 turns (<4) -> must stay live (not backfill)
+      sandbox.location.pathname = '/c/11111111-2222-3333-4444-555555555555';
+      tickFn();
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(recordedBatches.length, 3);
+      assert.equal(recordedBatches[2].length, 2);
+      assert.equal(recordedBatches[2].every((c) => c.isHydratedBackfill === undefined), true);
+    } finally {
+      Date.now = origNow;
+    }
+    sandbox.__AGContextMeter.dispose();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
