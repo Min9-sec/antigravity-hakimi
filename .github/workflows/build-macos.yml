@@ -43,15 +43,30 @@ jobs:
 
       - name: Build 哈基米.app
         run: |
-          set -euo pipefail
+          set -uo pipefail
           mkdir -p dist
-          bash ./build-hakimi.sh \
-            --fetch-latest \
-            --adhoc \
-            --no-restart \
-            --no-cli \
-            --client-lang zh-CN \
-            --app "$PWD/dist/哈基米.app"
+          for attempt in 1 2 3; do
+            echo "=== build attempt ${attempt}/3 ==="
+            rm -rf "dist/哈基米.app"
+            if bash ./build-hakimi.sh \
+                 --fetch-latest \
+                 --adhoc \
+                 --no-restart \
+                 --no-cli \
+                 --client-lang zh-CN \
+                 --app "$PWD/dist/哈基米.app"; then
+              if [ -d "dist/哈基米.app" ]; then
+                echo "build attempt ${attempt} succeeded"
+                break
+              fi
+            fi
+            echo "build attempt ${attempt} failed"
+            if [ "${attempt}" = "3" ]; then
+              echo "all build attempts failed" >&2
+              exit 1
+            fi
+            sleep $((attempt * 20))
+          done
           test -d "dist/哈基米.app"
           test -f "dist/哈基米.app/Contents/Resources/hakimi-build-meta.json"
           /usr/bin/codesign --verify --strict "dist/哈基米.app"
