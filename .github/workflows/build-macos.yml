@@ -18,7 +18,7 @@ concurrency:
 jobs:
   build:
     # macos-15 / macos-14 standard runners are Apple Silicon (arm64) on public repos.
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - name: Checkout
